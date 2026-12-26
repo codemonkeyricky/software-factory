@@ -66,7 +66,7 @@ h3 { font-size: 1rem; font-weight: 700; overflow-wrap: anywhere; }
 .muted { color: var(--muted); }
 .small { font-size: .9rem; }
 main, .top { max-width: 1240px; margin: 0 auto; padding: 0 16px; }
-main { display: grid; gap: 16px; padding-top: 16px; padding-bottom: 32px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-top: 16px; padding-bottom: 32px; }
 .top { padding-top: 16px; display: grid; gap: 8px; }
 .top-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
 .line-state { color: var(--muted); }
@@ -266,6 +266,7 @@ table { border-collapse: collapse; width: 100%; min-width: 640px; }
 th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { font-size: .9rem; color: var(--muted); font-weight: 600; }
 td { overflow-wrap: anywhere; }
+th:first-child, td:first-child { min-width: 110px; }
 .steps { display: inline-flex; gap: 2px; }
 .steps > span { width: 10px; height: 10px; border: 1px solid var(--muted); border-radius: 2px; }
 .steps > span.on { background: var(--accent); border-color: var(--accent); }
@@ -1098,7 +1099,8 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     }
     Array.prototype.forEach.call(box.children, function (square, index) {
       var on = unit.state === "done" || index < unit.step;
-      var current = unit.state !== "done" && index === unit.step;
+      var working = unit.state === "working" || unit.state === "stopped" || unit.state === "needs_human";
+      var current = working && index === unit.step;
       square.className = on ? "on" : (current ? "cur" : "");
     });
     box.setAttribute("aria-label", "step " + Math.min(unit.step + 1, unit.steps) + " of " + unit.steps);

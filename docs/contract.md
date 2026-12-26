@@ -89,7 +89,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 **Orchestrator review**
 - Due when the ledger changed since the last `review` and one of these holds: a unit became `stopped`, a `text` ask was answered, a station was paused by the conveyor, no unit is ready or working while units are left, or `every_s` has passed. Each stop (unit id with its `stopped_seq`), each answered `text` ask (id with its revision) and each station pause counts once, so a unit that stops again after a retry gets a new review. The last review time comes from the ledger after a restart.
 - Never two at once, never when the day budget is used up, and never less than 60 s after the last one.
-- It is a child process with `FACTORY_ACTOR=orchestrator`. After `max_rescues` rescues of a unit, a retry by the orchestrator is refused and the orchestrator must ask the user. Build now: see the list at the end.
+- It is a child process with `FACTORY_ACTOR=orchestrator`. After `max_rescues` rescues of a unit, a retry by the orchestrator is refused and the orchestrator must ask the user.
 
 **Agents**
 - For agent stations the runner writes the prompt file to `run/prompts/<run>.md` and feeds it to the command on stdin. It holds the station prompt, then the unit's title and brief, then `last_fail` and `goto_note` if set.
@@ -103,7 +103,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 - Unit branch `unit/<id>`, worktree `run/worktrees/<id>`, cut from the integration branch, so it holds the work of the units it needed. `ensure` creates the integration branch from `base` when it is missing. The integration branch has its own worktree, `run/worktrees/_integration`.
 - `refresh` runs before every agent step: it merges the integration branch into the unit branch. On a conflict it undoes the merge, keeps the old branch as `unit/<id>-old-<n>`, starts again from the integration branch and says so in the note.
 - Full signature: `gitwork.merge(root, unit, checks, run_checks)`; `run_checks(checks, cwd)` returns the check results. In `gitwork`, `unit` is the unit id.
-- `merge`: record the sha, merge with `--no-ff`, run the checks there. On any failure reset that worktree hard to the recorded sha. Build now: see the list at the end. It never touches the user's checkout, never pushes, and refuses if the integration branch is `main`, `master` or `base`.
+- `merge`: record the sha, merge with `--no-ff`, run the checks there. On any failure reset that worktree hard to the recorded sha. It never touches the user's checkout, never pushes, and refuses if the integration branch is `main`, `master` or `base`.
 
 **Processes**
 - One conveyor per root: `run/conveyor.lock` (flock). It writes `run/conveyor.json` `{"pid","ts"}` every 5 s; `conveyor_alive` means `ts` is under 15 s old and the pid exists.
@@ -123,8 +123,8 @@ These settle anything the parts above leave open. Where they differ, this sectio
 - An OSError while writing `run/conveyor.json` or while watching the ledger is printed once, and the loop goes on.
 - When a station is resumed, the conveyor starts a new generation for it. A failure of a step started in an older generation does not count toward `station_stop_after`.
 
-**Build now (not yet in code)**
-- `add` takes only `goal` and `unit` events. The CLI accepts any event type today.
-- `init` writes a `bin/factory` launcher. It does not write one yet.
-- `FACTORY_ACTOR=orchestrator` makes the CLI write `by: orchestrator`, and a retry by the orchestrator is refused at `review.max_rescues`. The conveyor sets the variable; the CLI does not read it yet and does not refuse yet.
-- Merge checks run on a detached head and the integration branch moves only after they pass. Today `gitwork.merge` moves the branch first and resets it on failure.
+**Launcher, actor, add and merge rules**
+- `add` takes only `goal` and `unit` events; any other type refuses the batch.
+- `init` writes a `bin/factory` launcher that runs the install this project was made with.
+- `FACTORY_ACTOR=orchestrator` makes the CLI write `by: orchestrator`; a retry by the orchestrator is refused at `review.max_rescues`. Any other actor value is an error.
+- Merge checks run on a detached head, and the integration branch moves only after they pass; a failed merge leaves the branch where it was.
