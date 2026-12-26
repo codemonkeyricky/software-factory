@@ -526,3 +526,83 @@ def test_id_rule_refuses_a_newline_anywhere_the_schema_checks_ids(value):
     schema = ledger._schema()
     assert ledger._problem(value, {"$ref": "#/$defs/id"}, schema, "id") == "id has a bad format"
     assert ledger._problem("g", {"$ref": "#/$defs/id"}, schema, "id") is None
+
+
+@pytest.mark.parametrize("by", ["orchestrator", "cli"])
+def test_retry_may_not_name_a_step_past_the_current_one(root, by):
+    add(root, [goal(), unit("a", ["plan", "build", "ship"])])
+    add(root, [start("r1", "a", 0, "plan"), end("r1", "pass", 1)])
+    with pytest.raises(LedgerError, match="is past step 1 of a"):
+        add(root, [retry("a", 2, "skip the build")], by)
+    assert unit_state(root, "a")["step"] == 1
+    add(root, [retry("a", 1, "same step")], by)
+    add(root, [retry("a", 0, "back to plan")], by)
+    assert unit_state(root, "a")["step"] == 0
+
+
+def test_route_is_fixed_once_a_unit_waited_at_a_human_step(root):
+    add(root, [goal(), unit("h", ["ship", "build"])])
+    with pytest.raises(LedgerError, match="is fixed once started"):
+        add(root, [unit("h", ["build"])])
+    add(root, [ask_event("h-ship", uid="h")])
+    with pytest.raises(LedgerError, match="is fixed once started"):
+        add(root, [unit("h", ["build"])])
+    assert unit_state(root, "h")["route"] == ["ship", "build"]
+
+
+def test_route_is_fixed_once_a_unit_was_retried_from_step_zero(root):
+    add(root, [goal(), unit("r", ["plan", "build"])])
+    add(root, [retry("r", 0, "again")], by="cli")
+    with pytest.raises(LedgerError, match="is fixed once started"):
+        add(root, [unit("r", ["build"])])
+
+
+def test_route_of_an_untouched_unit_without_a_human_step_may_still_change(root):
+    add(root, [goal(), unit("p", ["plan", "build"])])
+    add(root, [unit("p", ["build"])])
+    assert unit_state(root, "p")["route"] == ["build"]
+
+
+def test_closing_a_stale_answered_ask_does_not_pass_the_human_step(root):
+    add(root, [goal(), unit("a", ["plan", "ship"])])
+    add(root, [start("r1", "a", 0, "plan"), end("r1", "pass", 1), ask_event("a-ship", uid="a")])
+    add(root, [answer("a-ship", 1, "yes")], by="user")
+    add(root, [retry("a", 0, "redo")], by="orchestrator")
+    add(root, [start("r2", "a", 0, "plan"), end("r2", "pass", 1)])
+    assert unit_state(root, "a")["state"] == "needs_human"
+    add(root, [ask_close("a-ship", "stale")])
+    assert unit_state(root, "a")["state"] == "needs_human"
+    with pytest.raises(LedgerError, match="has no answered ask"):
+        add(root, [start("r3", "a", 1, "ship", pid=None, pid_start=None)], "conveyor")
+
+
+def test_new_ask_revision_clears_the_answer_so_the_human_step_waits_again(root):
+    add(root, [goal(), unit("a", ["plan", "ship"])])
+    add(root, [start("r1", "a", 0, "plan"), end("r1", "pass", 1), ask_event("a-ship", uid="a")])
+    add(root, [answer("a-ship", 1, "yes")], by="user")
+    add(root, [ask_event("a-ship", uid="a")])
+    assert unit_state(root, "a")["state"] == "needs_human"
+    with pytest.raises(LedgerError, match="has no answered ask"):
+        add(root, [start("r2", "a", 1, "ship", pid=None, pid_start=None)], "conveyor")
+
+
+def test_close_is_refused_while_a_human_step_waits_unanswered(root):
+    add(root, [goal(), unit("a", ["plan", "ship"])])
+    add(root, [start("r1", "a", 0, "plan"), end("r1", "pass", 1), ask_event("a-ship", uid="a")])
+    with pytest.raises(LedgerError, match="has no answer"):
+        add(root, [ask_close("a-ship")])
+    assert unit_state(root, "a")["state"] == "needs_human"
+
+
+def test_dropped_unit_stays_dropped_when_added_again(root):
+    add(root, [goal(), unit("d", ["plan"])])
+    add(root, [{"type": "unit_drop", "id": "d", "note": "split"}], by="orchestrator")
+    add(root, [unit("d", ["build"])])
+    assert unit_state(root, "d")["state"] == "dropped"
+
+
+def test_answer_to_a_question_closed_normally_says_it_is_closed(root):
+    add(root, [ask_event("q")])
+    add(root, [ask_close("q")])
+    with pytest.raises(LedgerError, match="this question is closed"):
+        add(root, [answer("q", 1, "yes")], by="user")

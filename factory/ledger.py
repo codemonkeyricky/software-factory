@@ -309,9 +309,9 @@ class _Replay:
 
     def _answered_now(self, ask):
         """True when an ask is closed, or has an answer on a revision that is not stale."""
-        if ask is None:
+        if ask is None or self._stale(ask):
             return False
-        return ask["closed"] or (ask["answer"] is not None and not self._stale(ask))
+        return ask["closed"] or ask["answer"] is not None
 
     # Derived state
 
@@ -368,13 +368,23 @@ class _Replay:
             unit = self._new_unit(uid, route, event["seq"])
             self.units[uid] = unit
         elif "route" in event:
-            if unit["started_at"] is not None and event["route"] != unit["route"]:
-                raise LedgerError(f"route of {uid} is fixed once started")
+            if event["route"] != unit["route"] and self._route_fixed(unit):
+                raise LedgerError(f"route of {uid} is fixed once started (or once it is retried, "
+                                  "asked about, or has a human station)")
             self._check_route(event["route"])
             unit["route"] = list(event["route"])
         for key in UNIT_FIELDS:
             if key in event:
                 unit[key] = event[key]
+
+    def _route_fixed(self, unit):
+        """True when an existing unit's route is fixed: it has run, been retried or asked about,
+        or has a human station."""
+        uid = unit["id"]
+        return (unit["started_at"] is not None
+                or unit["arrived_seq"] != unit["created_seq"]
+                or any(self.kinds.get(st) == "human" for st in unit["route"])
+                or any(ask["unit"] == uid for ask in self.asks.values()))
 
     @staticmethod
     def _new_unit(uid, route, seq):
@@ -405,6 +415,9 @@ class _Replay:
         step = unit["step"] if event["from_step"] is None else event["from_step"]
         if not 0 <= step < len(unit["route"]):
             raise LedgerError(f"step {step} is outside the route")
+        if step > unit["step"]:
+            raise LedgerError(f"retry from step {step} is past step {unit['step']} of {unit['id']}; "
+                              f"a retry may name a step from 0 to {unit['step']}")
         unit.update(step=step, fails={}, stopped=False, stopped_reason=None,
                     goto_note=event["note"], finished_at=None, arrived_seq=event["seq"])
         if event["by"] == "orchestrator":
@@ -515,7 +528,9 @@ class _Replay:
         if event["by"] != "user":
             raise LedgerError("only the user answers an ask")
         ask = self._ask(event["ask"])
-        if ask["closed"] or self._stale(ask):
+        if ask["closed"]:
+            raise LedgerError(f"ask {ask['id']}: this question is closed")
+        if self._stale(ask):
             raise LedgerError(f"ask {ask['id']} is closed: its unit arrived again since it was asked")
         if event["rev"] != ask["rev"]:
             raise LedgerError(f"rev {event['rev']} is not current rev {ask['rev']}")

@@ -53,6 +53,7 @@ When an ask with `unit` set has been answered and that unit is stopped:
 - Asking never stops the line. Put an ask only in `needs` of the units that truly depend on it. Give a recommendation. Keep other units ready.
 - Create an ask with one `bin/factory ask --id ...` line (see Commands). Use `--kind text` for a free-text question, `--kind choice` with `--option` lines for a choice, and `--kind approve` for a yes or change question.
 - For an answered text ask, act on the answer, then close it: `bin/factory close ASK --outcome "..."`.
+- A closed ask takes no answer: to ask again, open the same `--id` again with a new `bin/factory ask --id` line.
 - Never answer an ask yourself.
 
 Example ask, a text question for the user:
@@ -69,6 +70,8 @@ Add each goal and each unit with its own `bin/factory add` line. Each unit has:
 Leave out `route` (the `--route` flag) unless the unit needs another path; never leave out the verify or merge station.
 
 Use `--need` only for real data dependencies, so many units can run at once.
+
+`bin/factory add unit` with the id of an existing unit changes only the flags you give: leave out `--need` to keep its needs.
 
 Example: one goal, and one unit that needs another unit. Run each line as its own command:
 
