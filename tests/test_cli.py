@@ -318,3 +318,34 @@ def test_orchestrator_prompt_uses_only_one_line_commands():
     for command in commands:
         assert "\n" not in command and not any(bad in command for bad in ("<<", "|", "&&", ";"))
         assert " cd " not in f" {command} " and command.split()[1] in known, command
+
+
+def test_one_line_add_unit_on_an_existing_id_keeps_needs_and_params(tmp_path):
+    root = _small_root(tmp_path)
+    assert _run_cli("--root", root, "add", "unit", "--id", "x", "--goal", "g", "--title", "X",
+                    "--brief", "B", "--need", "unit:u")[0] == 0
+    params = _write_json(tmp_path / "params.json", {"type": "unit", "id": "x", "goal": "g",
+                                                     "title": "X", "brief": "B", "params": {"k": 1}})
+    assert _run_cli("--root", root, "add", params)[0] == 0
+    assert _run_cli("--root", root, "add", "unit", "--id", "x", "--goal", "g", "--title", "X2",
+                    "--brief", "B2")[0] == 0
+    unit = _unit(root, "x")
+    assert unit["title"] == "X2" and unit["brief"] == "B2"
+    assert unit["needs"] == ["unit:u"] and unit["params"] == {"k": 1}
+
+
+def test_retry_from_a_step_past_the_current_one_is_refused_by_the_cli(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]},
+         "verify": {"kind": "script", "command": ["true"]}}, ["build", "verify"],
+        budget={"run_usd": 1, "day_usd": 10},
+        review={"every_s": 1200, "command": [], "max_rescues": 2}))
+    add = _write_json(tmp_path / "add.json", [
+        {"type": "goal", "id": "g", "title": "Goal", "priority": 0},
+        {"type": "unit", "id": "u", "goal": "g", "title": "Unit"},
+    ])
+    assert _run_cli("--root", str(root), "add", add)[0] == 0
+    code, _, err = _run_cli("--root", str(root), "retry", "u", "--note", "skip", "--from-step", "1")
+    assert code == 1 and "retry from step 1 is past step 0 of u" in err
+    assert _unit(str(root))["step"] == 0

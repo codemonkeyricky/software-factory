@@ -454,3 +454,88 @@ def test_guard_refuses_integration_folder_that_is_not_a_worktree(tmp_path):
         gitwork.merge(root, "a", [], pass_checks)
     assert snapshot() == before
     assert (fake / "f.txt").read_text() == "plain\n"
+
+
+TWO_CHECKS = [{"name": "tests", "command": ["true"]}, {"name": "lint", "command": ["true"]}]
+
+
+@pytest.mark.parametrize("results, note", [
+    pytest.param([], "checks did not run: lint, tests", id="no-results"),
+    pytest.param([{"name": "tests", "ok": True}], "checks did not run: lint", id="one-of-two"),
+    pytest.param([{"name": "other", "ok": True}, {"name": "tests", "ok": True}],
+                 "checks did not run: lint", id="wrong-name"),
+])
+def test_merge_fails_when_configured_checks_did_not_all_run(tmp_path, results, note):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    before = integration_sha(root)
+    result = gitwork.merge(root, "a", TWO_CHECKS, lambda checks, cwd: results)
+    assert result["ok"] is False
+    assert result["note"] == note
+    assert integration_sha(root) == before
+    assert not (integration_path(root) / "f.txt").exists()
+
+
+def test_merge_fails_on_a_duplicate_check_result(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    before = integration_sha(root)
+    doubled = [{"name": "tests", "ok": True}, {"name": "tests", "ok": True}]
+    result = gitwork.merge(root, "a", [{"name": "tests"}], lambda checks, cwd: doubled)
+    assert result["ok"] is False
+    assert result["note"] == "check results do not match the configured checks: tests"
+    assert integration_sha(root) == before
+
+
+def snapshot(folder):
+    """Every file under folder (not .git) as bytes, plus HEAD and status."""
+    files = {}
+    for path in sorted(Path(folder).rglob("*")):
+        rel = path.relative_to(folder)
+        if rel.parts[0] == ".git" or not path.is_file():
+            continue
+        files[str(rel)] = path.read_bytes()
+    return files, run_git(folder, "rev-parse", "HEAD"), run_git(folder, "status", "--porcelain")
+
+
+def held_note(user):
+    return (f"factory/integration is checked out at {user}; "
+            "switch that folder to another branch, then retry")
+
+
+def test_merge_refused_before_checks_when_a_user_folder_has_the_branch(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    before = integration_sha(root)
+    user = tmp_path / "mine"
+    run_git(root, "worktree", "add", str(user), "factory/integration")
+    snap = snapshot(user)
+
+    def must_not_run(checks, cwd):
+        raise AssertionError("checks must not run while a user folder holds the branch")
+
+    result = gitwork.merge(root, "a", [{"name": "t"}], must_not_run)
+    assert result == {"ok": False, "note": held_note(user), "checks": []}
+    assert integration_sha(root) == before
+    assert snapshot(user) == snap
+
+
+def test_checkout_that_appears_during_checks_stops_the_branch_move(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    before = integration_sha(root)
+    user = tmp_path / "mine"
+    seen = {}
+
+    def run_checks(checks, cwd):
+        run_git(root, "worktree", "add", str(user), "factory/integration")
+        seen["snap"] = snapshot(user)
+        return [{"name": "t", "ok": True}]
+
+    result = gitwork.merge(root, "a", [{"name": "t"}], run_checks)
+    assert result["ok"] is False
+    assert result["note"] == held_note(user)
+    assert integration_sha(root) == before
+    assert snapshot(user) == seen["snap"]
+    assert run_git(user, "rev-parse", "--abbrev-ref", "HEAD") == "factory/integration"
+    assert not (integration_path(root) / "f.txt").exists()

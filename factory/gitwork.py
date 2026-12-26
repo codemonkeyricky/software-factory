@@ -6,6 +6,7 @@ import fcntl
 import json
 import re
 import subprocess
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -212,6 +213,26 @@ def _merge_lock(root):
         yield
 
 
+def _checked_out_at(root, integration: str) -> str | None:
+    """The folder where the integration branch is checked out, or None when no worktree has it."""
+    listing = _git(root, "worktree", "list", "--porcelain").stdout
+    for block in listing.split("\n\n"):
+        lines = block.splitlines()
+        folder = next((line[len("worktree "):] for line in lines if line.startswith("worktree ")), None)
+        if folder is not None and f"branch refs/heads/{integration}" in lines:
+            return folder
+    return None
+
+
+def _check_not_checked_out(root, integration: str) -> str | None:
+    """A note when a user folder has the integration branch checked out, else None."""
+    folder = _checked_out_at(root, integration)
+    if folder is None:
+        return None
+    return (f"{integration} is checked out at {folder}; "
+            "switch that folder to another branch, then retry")
+
+
 def _move_branch(root, integration: str, new: str, old: str) -> bool:
     """Compare and swap the integration branch from `old` to `new`; False when it has moved."""
     result = _git(root, "update-ref", f"refs/heads/{integration}", new, old, check=False)
@@ -225,6 +246,9 @@ def _merge_into(root, unit: str, checks: list, run_checks, base: str, integratio
     points where this merge started.
     """
     int_path = _ensure_integration(root, base, integration)
+    held = _check_not_checked_out(root, integration)
+    if held is not None:
+        return {"ok": False, "note": held, "checks": []}
     before = _branch_sha(root, integration)
     _rollback(int_path, before)
     branch = f"unit/{unit}"
@@ -254,10 +278,25 @@ def _merge_into(root, unit: str, checks: list, run_checks, base: str, integratio
     except Exception as exc:  # the caller's checks raised: undo the merge
         _rollback(int_path, _branch_sha(root, integration))
         return {"ok": False, "note": f"checks raised: {exc}", "checks": []}
+    if checks:
+        expected, got = Counter(c["name"] for c in checks), Counter(r.get("name") for r in results)
+        if expected != got:
+            _rollback(int_path, _branch_sha(root, integration))
+            missing = sorted((expected - got).elements())
+            if missing:
+                note = "checks did not run: " + ", ".join(missing)
+            else:
+                extra = sorted(str(name) for name in (got - expected).elements())
+                note = "check results do not match the configured checks: " + ", ".join(extra)
+            return {"ok": False, "note": note, "checks": results}
     failed = [r["name"] for r in results if not r["ok"]]
     if failed:
         _rollback(int_path, _branch_sha(root, integration))
         return {"ok": False, "note": "checks failed: " + ", ".join(failed), "checks": results}
+    held = _check_not_checked_out(root, integration)
+    if held is not None:
+        _rollback(int_path, _branch_sha(root, integration))
+        return {"ok": False, "note": held, "checks": results}
     new = _head(int_path)
     if new != before and not _move_branch(root, integration, new, before):
         _rollback(int_path, _branch_sha(root, integration))

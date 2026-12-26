@@ -526,7 +526,9 @@ def _add_event(args):
         priority = DEFAULT_PRIORITY if args.priority is None else args.priority
         return {"type": "goal", "id": args.id, "title": args.title, "priority": priority}
     event = {"type": "unit", "id": args.id, "goal": args.goal, "title": args.title,
-             "brief": args.brief, "needs": list(args.needs or []), "params": {}}
+             "brief": args.brief}
+    if args.needs is not None:
+        event["needs"] = list(args.needs)
     if args.route is not None:
         event["route"] = args.route.split(",")
     if args.priority is not None:
