@@ -1,0 +1,250 @@
+"""Git worktrees for units: create, refresh, commit, merge and remove."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import re
+import subprocess
+from contextlib import contextmanager
+from pathlib import Path
+
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+INTEGRATION_DIR = "_integration"
+FALLBACK_IDENTITY = {"user.name": "Software Factory", "user.email": "factory@localhost"}
+NO_HOOKS = ["-c", "core.hooksPath=/dev/null"]
+PROTECTED_BRANCHES = ("main", "master")
+
+
+class GitError(RuntimeError):
+    """A git command failed; the message is git's own text."""
+
+
+def _check_id(unit: str) -> str:
+    """Return the unit id, or raise ValueError when it breaks the contract pattern."""
+    if not isinstance(unit, str) or ID_RE.fullmatch(unit) is None:
+        raise ValueError(f"bad unit id: {unit!r}")
+    return unit
+
+
+def _git(path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    """Run git with `-C path` and argv only; raise GitError with git's words on failure."""
+    result = subprocess.run(
+        ["git", "-C", str(path), *args], capture_output=True, text=True
+    )
+    if check and result.returncode != 0:
+        text = (result.stderr or result.stdout).strip()
+        raise GitError(text or f"git {args[0]} failed")
+    return result
+
+
+def _settings(root) -> tuple[str, str]:
+    """Read (base, integration) from root/factory.json and refuse protected branches."""
+    config = json.loads((Path(root) / "factory.json").read_text())
+    git = config.get("git")
+    if not git:
+        raise GitError("factory.json has no git section; git work is off")
+    base, integration = git["base"], git["integration"]
+    if integration in (*PROTECTED_BRANCHES, base):
+        raise GitError(f"refusing integration branch {integration!r}")
+    return base, integration
+
+
+def _branch_exists(root, branch: str) -> bool:
+    """True when the local branch exists."""
+    return _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+
+
+def _is_ancestor(root, ancestor: str, descendant: str) -> bool:
+    """True when `ancestor` is reachable from `descendant` (both branch names)."""
+    result = _git(
+        root,
+        "merge-base",
+        "--is-ancestor",
+        f"refs/heads/{ancestor}",
+        f"refs/heads/{descendant}",
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _identity_args(path) -> list[str]:
+    """`-c` pairs for any identity the repo does not configure."""
+    args: list[str] = []
+    for key, fallback in FALLBACK_IDENTITY.items():
+        if not _git(path, "config", "--get", key, check=False).stdout.strip():
+            args += ["-c", f"{key}={fallback}"]
+    return args
+
+
+def _head(path) -> str:
+    """The commit sha at HEAD of a worktree."""
+    return _git(path, "rev-parse", "HEAD").stdout.strip()
+
+
+def _rollback(path, sha: str) -> None:
+    """Reset a worktree hard to `sha` and remove new untracked files."""
+    _git(path, "reset", "--hard", sha)
+    _git(path, "clean", "-fd")
+
+
+def _unit_path(root, unit: str) -> Path:
+    """Folder of a unit's worktree."""
+    return Path(root) / "run" / "worktrees" / unit
+
+
+def _ensure_tree(root, path: Path, branch: str, start: str) -> str:
+    """Make `path` a worktree on `branch`, cutting the branch from `start` if missing."""
+    _git(root, "worktree", "prune")
+    if not path.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if _branch_exists(root, branch):
+            _git(root, "worktree", "add", str(path), branch)
+        else:
+            _git(root, "worktree", "add", "-b", branch, str(path), start)
+    return str(path)
+
+
+def _ensure_integration(root, base: str, integration: str) -> Path:
+    """Create the integration branch from base if missing, and its worktree."""
+    if not _branch_exists(root, integration):
+        _git(root, "branch", integration, base)
+    path = Path(root) / "run" / "worktrees" / INTEGRATION_DIR
+    _ensure_tree(root, path, integration, integration)
+    return path
+
+
+def ensure(root, unit: str) -> str:
+    """Create or repair the unit's worktree and return its path."""
+    _check_id(unit)
+    base, integration = _settings(root)
+    _ensure_integration(root, base, integration)
+    return _ensure_tree(root, _unit_path(root, unit), f"unit/{unit}", integration)
+
+
+def commit_all(root, unit: str, message: str) -> str | None:
+    """Commit all work in the unit worktree; return the sha, or None when nothing changed."""
+    path = ensure(root, unit)
+    _git(path, "add", "-A")
+    if _git(path, "diff", "--cached", "--quiet", check=False).returncode == 0:
+        return None
+    _git(path, *NO_HOOKS, *_identity_args(path), "commit", "-m", message)
+    return _head(path)
+
+
+def changed(root, unit: str) -> bool:
+    """True when the unit worktree has uncommitted work."""
+    _check_id(unit)
+    path = _unit_path(root, unit)
+    if not path.is_dir():
+        return False
+    return bool(_git(path, "status", "--porcelain").stdout.strip())
+
+
+def _set_aside(root, unit: str, path: Path) -> str:
+    """Remove the unit worktree and rename its branch to unit/<id>-old-<n>."""
+    branch = f"unit/{unit}"
+    _git(root, "worktree", "remove", "--force", str(path))
+    n = 1
+    while _branch_exists(root, f"{branch}-old-{n}"):
+        n += 1
+    old = f"{branch}-old-{n}"
+    _git(root, "branch", "-m", branch, old)
+    return old
+
+
+def refresh(root, unit: str) -> str | None:
+    """Merge the integration branch into the unit branch; return a note, or None if up to date."""
+    _check_id(unit)
+    _, integration = _settings(root)
+    branch = f"unit/{unit}"
+    path = Path(ensure(root, unit))
+    if _is_ancestor(root, integration, branch):
+        return None
+    result = _git(
+        path,
+        *NO_HOOKS,
+        *_identity_args(path),
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        integration,
+        check=False,
+    )
+    if result.returncode == 0:
+        return f"merged {integration} into {branch}"
+    old = _set_aside(root, unit, path)
+    ensure(root, unit)
+    return f"conflict with {integration}: kept old branch {old}, restarted {branch} from {integration}"
+
+
+@contextmanager
+def _merge_lock(root):
+    """Hold an exclusive flock on run/merge.lock."""
+    lock_path = Path(root) / "run" / "merge.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _merge_into(root, unit: str, checks: list, run_checks, base: str, integration: str) -> dict:
+    """Merge the unit branch into integration and run checks; roll back on any failure."""
+    int_path = _ensure_integration(root, base, integration)
+    _rollback(int_path, _head(int_path))
+    before = _head(int_path)
+    branch = f"unit/{unit}"
+    if not _branch_exists(root, branch) or _is_ancestor(root, branch, integration):
+        note = "nothing to merge"
+    else:
+        result = _git(
+            int_path,
+            *NO_HOOKS,
+            *_identity_args(int_path),
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            f"Merge {branch}",
+            branch,
+            check=False,
+        )
+        if result.returncode != 0:
+            _rollback(int_path, before)
+            text = (result.stdout + result.stderr).strip()
+            return {"ok": False, "note": f"merge conflict: {text}", "checks": []}
+        note = f"merged {branch}"
+    try:
+        results = run_checks(checks, str(int_path))
+    except Exception as exc:  # the caller's checks raised: undo the merge
+        _rollback(int_path, before)
+        return {"ok": False, "note": f"checks raised: {exc}", "checks": []}
+    failed = [r["name"] for r in results if not r["ok"]]
+    if failed:
+        _rollback(int_path, before)
+        return {"ok": False, "note": "checks failed: " + ", ".join(failed), "checks": results}
+    return {"ok": True, "note": note, "checks": results}
+
+
+def merge(root, unit: str, checks: list, run_checks) -> dict:
+    """Merge a unit into integration, run checks there, and undo everything on failure.
+
+    `run_checks(checks, cwd)` returns `[{"name", "ok", ...}]`.
+    """
+    _check_id(unit)
+    base, integration = _settings(root)
+    with _merge_lock(root):
+        return _merge_into(root, unit, checks, run_checks, base, integration)
+
+
+def remove(root, unit: str) -> None:
+    """Remove the unit worktree; delete its branch only when merged into integration."""
+    _check_id(unit)
+    _, integration = _settings(root)
+    path = _unit_path(root, unit)
+    if path.is_dir():
+        _git(root, "worktree", "remove", "--force", str(path))
+    _git(root, "worktree", "prune")
+    branch = f"unit/{unit}"
+    if _branch_exists(root, branch) and _is_ancestor(root, branch, integration):
+        _git(root, "branch", "-D", branch)
