@@ -531,8 +531,6 @@ class Conveyor:
         self.jobs[job["run"]] = job
         try:
             if cfg.get("builtin") == "merge":
-                self._append([_step_start_event(job, os.getpid(), None)])
-                job["started"] = True
                 self._launch(job, self._work_merge, cfg)
             else:
                 cwd = self._prepare(job, cfg.get("kind", "script"))
