@@ -1,0 +1,116 @@
+# Factory contract
+
+Every module follows this file exactly. Change it here first, then in the code.
+
+**Files under `--root`:** `factory.json` (config), `ledger/ledger.jsonl` (append only, kept in git), `ledger/files/<ask>/` (previews), `run/` (ignored: locks, logs, worktrees).
+
+**factory.json:** `{"name","port":8990,"stations":{<id>:{"kind":"script"|"agent"|"human","command":[argv],"prompt":"agents/x.md","checks":[{"name","command":[argv]}],"wip":int,"timeout_s":int,"retries":int,"on_fail":station|null}},"default_route":[ids],"budget":{"run_usd":1,"day_usd":10},"review":{"every_s":1200,"command":[argv],"max_rescues":2},"station_stop_after":3}`. In argv, `{unit}`, `{root}`, `{worktree}` and `{prompt_file}` are replaced as whole strings; no shell.
+
+**Event:** `{"v":1,"seq":line number from 1,"ts":ISO UTC,"by":"user"|"conveyor"|"orchestrator"|"cli","type",...}`. Only the server writes `by:user`. Ids match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`.
+
+| type | fields |
+| --- | --- |
+| `goal` | id, title, priority (lower first) |
+| `unit` | id, goal, title, brief, route, needs `["unit:x","ask:y"]`, priority, params. Same id updates the given fields; route is fixed once started |
+| `unit_drop` | id, note |
+| `unit_retry` | id, note, from_step or null. Resets attempts; counts as one rescue when by orchestrator |
+| `step_start` | unit, step (index), station, run (unique id), attempt, pid, pid_start |
+| `progress` | run, done, total, note |
+| `step_end` | run, result `pass`/`fail`/`lost`, checks `[{name,ok,exit,seconds,tail}]`, cost_usd, note |
+| `station` | id, paused, reason |
+| `ask` | id, title, question, kind `approve`/`choice`/`text`, options `[{id,label}]`, recommend, files, unit or null. Same id again is a new revision |
+| `answer` | ask, rev, answer (`yes`, `change`, an option id, or `text`), note. Last one on the current revision wins |
+| `ask_close` | ask, outcome |
+| `review` | seq_seen, summary, cost_usd |
+
+**Derived unit state, first match wins:** done, dropped, working, stopped (attempts used up), needs_human (an unanswered ask in needs, or at a human station), blocked (a needed unit is not done), ready.
+
+**Rules:**
+- An ask counts as answered once it has an answer on the current revision; no agent is needed to unblock its units.
+- `lost` does not use up an attempt.
+- At a human station the conveyor writes the ask. `yes` passes the step; `change` needs a note and sends the unit back to the nearest earlier agent station with that note.
+- An invalid line is reported in `error`, and writers refuse to append until it is fixed. Batches are all or nothing. Appends use flock plus fsync.
+
+**`ledger.load(root)` returns:** `{"seq","error","goals":[],"units":[{...fields,"state","step","steps","attempt","rescues","progress":0..1,"run","waiting_on":[],"last_fail"}],"stations":{},"asks":[{...,"rev","state":"open"|"answered"|"closed","answer"}],"decisions":[newest first],"runs":[],"reviews":[],"cost_today"}`. Unit progress = (finished steps + reported part of the current step) / steps.
+
+**Python interfaces:**
+- `ledger.load(root)`, `ledger.append(root, events, by)`, `ledger.wait(root, after_seq, types, timeout)`
+- `schedule.pick(state, config, now) -> [{"unit","step","station"}]` (pure)
+- `runner.run_step(root, config, unit, station, run, on_progress) -> step_end fields`. Workers report by printing `FACTORY-PROGRESS done/total note`. For agent stations it also writes the prompt file and reads cost from the JSON output.
+- `gitwork.ensure(root, unit) -> path`, `gitwork.merge(root, unit, checks) -> {"ok","note","checks"}`, `gitwork.remove(root, unit)`
+- `metrics.compute(state, config, now) -> {"left","done","total","eta","eta_reason","stations":{id:{"wip","busy","queue","cycle_s","first_pass"}},"bottleneck","top_failures":[],"done_by_hour":[]}` (pure)
+
+**HTTP:** `GET /` page. `GET /api/state` returns `{"state","metrics","config","can_answer","conveyor_alive"}`. `GET /files/<ask>/<name>` serves only files an ask names. `POST /api/answer {"ask","rev","answer","note"}` returns 200, or 400 `{"error"}`. Host and Origin are checked; body limit 16 kB.
+
+**CLI:** `init PATH`, `run [--once|--until-idle]`, `serve`, `status [--json]`, `next`, `add FILE.json`, `retry`, `drop`, `ask`, `close`, `pause`, `resume`, `wait`, `check`, `kaizen`. It refuses `answer` events.
+
+## Details
+
+These settle anything the parts above leave open. Where they differ, this section wins.
+
+**Config**
+- Top-level `"git": {"base":"main","integration":"factory/integration"}` or `null`. With `null` there are no worktrees: `{worktree}` is `{root}`, and nothing is committed or merged.
+- A station may have `"builtin":"merge"` instead of `command` (kind `script`). The conveyor then calls `gitwork.merge` with that station's `checks`.
+- An agent station may have `"must_change": true`: the step fails if the unit branch has no change against the integration branch.
+- Placeholders are replaced inside each argv item. There is never a shell. Commands and checks run with cwd = the worktree. `command` may be empty for a station that only has checks.
+- Defaults when missing: wip 1, timeout_s 1800, retries 1, on_fail null, checks [].
+- `day_usd` counts the current UTC day.
+
+**What the conveyor decides, it records**
+- `step_end` also carries `goto`: a step index or null. `pass`: step + 1 (equal to the route length means done). `lost`: the same step. `fail`: the index of `on_fail` if set and earlier in the route, else the same step; null when attempts are used up, which means the unit is `stopped`. Replay only follows `goto`; it never works out retries from the config.
+- attempt = 1 + the number of `fail` ends of that step since the unit's last `unit_retry`. Attempts are used up when the fails of that step since then exceed `retries`.
+- `unit_retry` moves the unit to `from_step`, or to the step where it stopped when null, and clears `stopped`. `rescues` counts the `unit_retry` events by `orchestrator` since the last one by `cli` or `user`.
+- Only one run per unit is open at a time. `ledger.append` refuses a `step_start` for a unit that is not `ready` (exception: the human step batch below), a second end for a run, and `progress` or `step_end` for a run that is not open.
+
+**Human stations**
+- `ledger.load` reads station kinds from `factory.json`; if that file is missing, every station counts as `script`.
+- When a unit reaches a human station and has no ask that is open or answered, the conveyor appends an ask of kind `approve`, id `<unit>-<station>` cut to 64 characters, with `unit` set. The unit is `needs_human` from the moment it arrives there.
+- Once answered, the conveyor appends one batch: `step_start` (pid null, attempt 1), `step_end`, `ask_close`. `yes` is `pass`. `change` is `fail` with `goto` = the nearest earlier agent station (else step 0) and the user's note. A `change` never uses up attempts.
+- An answer can be changed until the ask is closed. `change` and `text` need a note.
+- An ask in `needs` does not have to be closed: answered is enough. A closed ask also counts as answered.
+
+**State fields**
+- Each unit also has `goto_note` (the latest unit_retry note or change note since the last pass, or null), `stopped_reason`, `created_seq`, and `started_at`, `finished_at` (ISO or null). `last_fail` is `{"station","note","checks":[failed checks only]}` or null.
+- `progress` is 1 when done. The reported part is done/total of the open run, clamped to 0..1.
+- `runs`: `[{"run","unit","step","station","attempt","started","ended"|null,"result"|null,"cost_usd","pid","pid_start","checks","note","done","total"}]`, oldest first.
+- `goals`: `[{"id","title","priority","units","units_done"}]`; dropped units are not counted.
+- `stations`: `{<id>: {"paused":bool,"reason":text|null}}`, only for stations named by events.
+- `error` is null or text. A missing ledger is an empty state with error null. Unknown fields in events are refused.
+- `cost_today` adds the `cost_usd` of `step_end` and `review` events of the current UTC day.
+
+**Scheduling order**
+- Only `ready` units, never at human stations or paused stations, never above `wip`. When `cost_today >= day_usd`, agent stations get nothing.
+- Stations nearest the end of the route are filled first. Within a station: goal priority, then the goal with the fewest running units, taking turns, then unit priority, then `created_seq`.
+
+**Line stop**
+- When `station_stop_after` different units fail in a row at one station, with no pass between them, the conveyor pauses that station with a reason. Other stations go on. Only `resume` starts it again, and the count starts from there.
+
+**Orchestrator review**
+- Due when the ledger changed since the last `review` and one of these holds: a unit became `stopped`, a `text` ask was answered, a station was paused by the conveyor, no unit is ready or working while units are left, or `every_s` has passed.
+- Never two at once, never when the day budget is used up, and never less than 60 s after the last one.
+- It is a child process with `FACTORY_ACTOR=orchestrator`. The CLI writes `by` from that variable (`orchestrator`, else `cli`). After `max_rescues` rescues of a unit, the CLI refuses another retry by the orchestrator and tells it to ask the user.
+
+**Agents**
+- For agent stations the runner writes the prompt file to `run/prompts/<run>.md` and feeds it to the command on stdin. It holds the station prompt, then the unit's title and brief, then `last_fail` and `goto_note` if set.
+- Cost is `total_cost_usd` of the JSON object the command prints. Missing or unreadable output means cost 0, and the step fails if `is_error` is true.
+- The agent's final text (`result` in that JSON) is saved as `run/results/<run>.txt`. If its last non-empty line starts with `BLOCKED:` or `VERDICT: FAIL`, the step fails with that line as the note.
+- Full signature: `runner.run_step(root, config, unit, station, run, on_progress, worktree=None, on_start=None)`; `on_start(pid, pid_start)` is called once when the first process starts. Also `runner.run_checks(checks, cwd, root, unit_id, log_path, deadline=None, env=None)` and `runner.kill_group(pid, pid_start)`.
+- After an agent step passes its checks, the conveyor calls `gitwork.commit_all`. Agents do not run git.
+
+**Git work**
+- Also: `gitwork.commit_all(root, unit, message) -> sha or null`, `gitwork.changed(root, unit) -> bool` (counts uncommitted work), `gitwork.refresh(root, unit) -> note or null`.
+- Unit branch `unit/<id>`, worktree `run/worktrees/<id>`, cut from the integration branch, so it holds the work of the units it needed. `ensure` creates the integration branch from `base` when it is missing. The integration branch has its own worktree, `run/worktrees/_integration`.
+- `refresh` runs before every agent step: it merges the integration branch into the unit branch. On a conflict it undoes the merge, keeps the old branch as `unit/<id>-old-<n>`, starts again from the integration branch and says so in the note.
+- Full signature: `gitwork.merge(root, unit, checks, run_checks)`; `run_checks(checks, cwd)` returns the check results. In `gitwork`, `unit` is the unit id.
+- `merge`: record the sha, merge with `--no-ff`, run the checks there. On any failure reset that worktree hard to the recorded sha. It never touches the user's checkout, never pushes, and refuses if the integration branch is `main`, `master` or `base`.
+
+**Processes**
+- One conveyor per root: `run/conveyor.lock` (flock). It writes `run/conveyor.json` `{"pid","ts"}` every 5 s; `conveyor_alive` means `ts` is under 15 s old and the pid exists.
+- Each step runs in its own process group. On timeout: SIGTERM, 5 s, SIGKILL. The step fails with the note `timed out`.
+- At start the conveyor ends every open run as `lost`, after killing its process group if pid and pid_start (field 22 of `/proc/<pid>/stat`) still match.
+- `progress` events: at most one every 2 s per run, plus the last one.
+- `ledger.wait` returns the matching events (`types` null means any), or `[]` at timeout. It polls the file size every 0.5 s.
+- Logs of each run: `run/logs/<run>.log`. A check's `tail` is the last 2000 characters.
+
+**Trust**
+- Ledger text comes from agents. The page shows it with `textContent` only. `by:user` is refused by the CLI, but any process of the same user could write the file: this guards against mistakes, not attacks.
