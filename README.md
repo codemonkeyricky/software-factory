@@ -72,6 +72,7 @@ A question is an ask in the ledger. The conveyor opens one when a unit reaches a
 - A choice takes one option id. A text ask takes a note.
 - Units that do not need the ask keep going. Only units listed in its `needs`, or waiting at its station, stop.
 - You can change an answer until the ask is closed. The CLI never answers.
+- The code guards existing units: a fixed route cannot change and a retry cannot skip a human station. For new units, keeping the human stations of the old route is a rule in the orchestrator prompt, not enforced.
 
 ## States
 

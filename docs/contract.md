@@ -11,7 +11,7 @@ Every module follows this file exactly. Change it here first, then in the code.
 | type | fields |
 | --- | --- |
 | `goal` | id, title, priority (lower first) |
-| `unit` | id, goal, title, brief, route, needs `["unit:x","ask:y"]`, priority, params. Same id updates the given fields; route is fixed once started |
+| `unit` | id, goal, title, brief, route, needs `["unit:x","ask:y"]`, priority, params. Same id updates the given fields; route is fixed once the unit is started, retried, asked about, or has a human station, and a different route is then refused |
 | `unit_drop` | id, note |
 | `unit_retry` | id, note, from_step or null. Resets attempts; counts as one rescue when by orchestrator |
 | `step_start` | unit, step (index), station, run (unique id), attempt, pid, pid_start |
@@ -60,7 +60,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 - `step_end` also carries `goto`: a step index or null. `pass`: step + 1 (equal to the route length means done). `lost`: the same step. `fail`: the index of `on_fail` if set and earlier in the route, else the same step; null when attempts are used up, which means the unit is `stopped`. Replay only follows `goto`; it never works out retries from the config.
 - attempt = 1 + the number of `fail` ends of that step since the unit's last `unit_retry`. Attempts are used up when the fails of that step since then exceed `retries`.
 - `unit_retry` moves the unit to `from_step`, or to the step where it stopped when null, and clears `stopped`. `rescues` counts the `unit_retry` events by `orchestrator` since the last one by `cli` or `user`.
-- `from_step` of a retry must not be past the unit's current step.
+- `from_step` of a retry must be an integer from 0 to the unit's current step, for `by: orchestrator` and `by: cli` alike. A larger one is refused with `retry from step N is past step M of UNIT`.
 - Only one run per unit is open at a time. `ledger.append` refuses a `step_start` for a unit that is not `ready` (exception: the human step batch below), a second end for a run, and `progress` or `step_end` for a run that is not open.
 
 **Human stations**
@@ -69,7 +69,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 - Once answered, the conveyor appends one batch: `step_start` (pid null, attempt 1), `step_end`, `ask_close`. `yes` is `pass`. `change` is `fail` with `goto` = the nearest earlier agent station (else step 0) and the user's note. A `change` never uses up attempts.
 - An answer can be changed until the ask is closed. `change` and `text` need a note.
 - A human-station ask with `unit` set is stale when its revision seq is not greater than the unit's `arrived_seq` (set by `unit_retry` and by a `step_end` with a goto). A stale ask is `closed` in the view and refuses answers; the unit must be asked again.
-- An ask in `needs` does not have to be closed: answered is enough. A closed ask also counts as answered.
+- An ask in `needs` does not have to be closed: answered is enough. A closed ask also counts as answered, unless it is stale. A stale ask, answered or closed, never counts as answered; the unit must be asked again.
 
 **State fields**
 - Each unit also has `goto_note` (the latest unit_retry note or change note since the last pass, or null), `stopped_reason`, `created_seq`, and `started_at`, `finished_at` (ISO or null). `last_fail` is `{"station","note","checks":[failed checks only]}` or null.

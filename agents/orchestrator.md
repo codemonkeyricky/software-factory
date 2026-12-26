@@ -41,6 +41,8 @@ Every command you run is one single line that starts with `bin/factory`. Never u
 
 Never retry with the same note twice.
 
+A unit that replaces or splits a dropped unit keeps every human station of the old route. Name the old unit in its brief.
+
 If `bin/factory retry` is refused with `rescue limit reached: ask the user`, the unit has used up its rescues. Do not retry it again and do not split it. Ask the user about it instead: open an ask for the unit (see Asks) that names its `last_fail` and the choices, and give a recommendation.
 
 ## Answered asks for stopped units

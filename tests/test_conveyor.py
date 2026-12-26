@@ -986,3 +986,73 @@ def test_stop_during_the_first_merge_check_loses_the_step_and_starts_no_more_che
     run_idle(root)  # a restart runs the step again
     assert [e["result"] for e in of_type(root, "step_end", "a")] == ["lost", "pass"]
     assert unit_of(root, "a")["state"] == "done"
+
+
+def _integration_sha(root_path):
+    """The sha of the integration branch, or an empty string when it does not exist."""
+    done = subprocess.run(["git", "-C", str(root_path), "rev-parse", "-q", "--verify",
+                           "refs/heads/integration"], capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def test_join_deadline_between_two_checks_fails_and_integration_stays_at_old_sha(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    checks = [{"name": "first", "command": _mark("first.done", 0.4)},
+              {"name": "second", "command": py("import time\ntime.sleep(5)\n")},
+              {"name": "third", "command": _mark("third.done")}]
+    stations = {
+        "write": {"kind": "agent", "command": py(WRITE), "prompt": "agents/write.md"},
+        "merge": {"kind": "script", "builtin": "merge", "timeout_s": 1, "retries": 0,
+                  "checks": checks},
+    }
+    root = make_root(tmp_path, stations, ["write", "merge"],
+                     git={"base": "main", "integration": "integration"})
+    git(root_path, "add", "factory.json", "agents")
+    git(root_path, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm",
+        "config")
+    base = git(root_path, "rev-parse", "main")
+    add_unit(root, "a")
+    run_idle(root)
+    end = of_type(root, "step_end", "a")[-1]
+    assert end["result"] == "fail"
+    assert [c["ok"] for c in end["checks"]] == [True, False, False]
+    assert not Path(root, "third.done").exists()
+    assert _integration_sha(root_path) == base
+    assert "b.txt" not in git(root_path, "ls-tree", "--name-only", "main").split()
+
+
+def test_user_checkout_of_integration_refuses_merge_then_retry_after_switch_merges(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {
+        "write": {"kind": "agent", "command": py(WRITE), "prompt": "agents/write.md"},
+        "merge": {"kind": "script", "builtin": "merge",
+                  "checks": [{"name": "guard", "command": py(GUARD)}]},
+    }
+    root = make_root(tmp_path, stations, ["write", "merge"],
+                     git={"base": "main", "integration": "integration"})
+    git(root_path, "add", "factory.json", "agents")
+    git(root_path, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm",
+        "config")
+    add_unit(root, "good")
+    run_idle(root)
+    assert unit_of(root, "good")["state"] == "done"
+    git(root_path, "switch", "integration")
+    head = git(root_path, "rev-parse", "HEAD")
+    integration = _integration_sha(root_path)
+    add_unit(root, "b")
+    run_idle(root)
+    end = of_type(root, "step_end", "b")[-1]
+    assert end["result"] == "fail"
+    assert "is checked out at" in end["note"] and "switch that folder" in end["note"]
+    assert git(root_path, "rev-parse", "HEAD") == head
+    assert git(root_path, "symbolic-ref", "--short", "HEAD") == "integration"
+    assert _integration_sha(root_path) == integration
+    assert not Path(root_path, "b.txt").exists()
+    assert Path(root_path, "README.md").read_text(encoding="utf-8") == "base\n"
+    git(root_path, "switch", "main")
+    assert _cli("--root", root, "retry", "b", "--note", "switched")[0] == 0
+    run_idle(root)
+    assert unit_of(root, "b")["state"] == "done"
+    assert git(root_path, "show", "integration:b.txt") == "done"

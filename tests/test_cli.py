@@ -8,7 +8,7 @@ import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from factory import cli, ledger
+from factory import cli, conveyor, ledger
 
 ACTOR = "FACTORY_ACTOR"
 LIMIT_TEXT = "rescue limit reached: ask the user"
@@ -349,3 +349,29 @@ def test_retry_from_a_step_past_the_current_one_is_refused_by_the_cli(tmp_path):
     code, _, err = _run_cli("--root", str(root), "retry", "u", "--note", "skip", "--from-step", "1")
     assert code == 1 and "retry from step 1 is past step 0 of u" in err
     assert _unit(str(root))["step"] == 0
+
+
+def test_orchestrator_retry_past_an_approve_step_is_refused_and_the_unit_still_waits(tmp_path, monkeypatch):
+    monkeypatch.delenv(ACTOR, raising=False)
+    root = str(tmp_path / "line")
+    _write_json(Path(root) / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]},
+         "verify": {"kind": "script", "command": ["true"]},
+         "approve": {"kind": "human"},
+         "merge": {"kind": "script", "command": ["true"]}},
+        ["build", "verify", "approve", "merge"],
+        budget={"run_usd": 1, "day_usd": 10},
+        review={"every_s": 1200, "command": [], "max_rescues": 2}))
+    add = _write_json(tmp_path / "add.json", [
+        {"type": "goal", "id": "g", "title": "Goal", "priority": 0},
+        {"type": "unit", "id": "u", "goal": "g", "title": "Unit"},
+    ])
+    assert _run_cli("--root", root, "add", add)[0] == 0
+    assert conveyor.Conveyor(root).run(until_idle=True) == 0
+    waiting = _unit(root)
+    assert waiting["step"] == 2 and waiting["state"] == "needs_human"
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    code, _, err = _run_cli("--root", root, "retry", "u", "--note", "skip approve", "--from-step", "3")
+    assert code == 1 and "retry from step 3 is past step 2 of u" in err
+    assert _unit(root)["step"] == 2 and _unit(root)["state"] == "needs_human"
+    assert not [e for e in _events(root) if e["type"] == "unit_retry"]
