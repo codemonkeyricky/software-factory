@@ -1,0 +1,486 @@
+"""The factory command line. Every command prints short lines; errors go to stderr with exit 1."""
+
+import argparse
+import importlib
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from factory import conveyor, gitwork, ledger, schedule
+
+STATUS_LINES = 25
+NEXT_LINES = 30
+DEFAULT_WIP = 1
+DEFAULT_WAIT_S = 60
+CONFIG_KEYS = ("name", "port", "stations", "default_route", "budget", "review",
+               "station_stop_after", "git")
+STATION_KEYS = ("kind", "command", "prompt", "checks", "wip", "timeout_s", "retries",
+                "on_fail", "builtin", "must_change")
+STATION_KINDS = ("script", "agent", "human")
+DEFAULT_PORT = 8990
+STUB_CONFIG = {
+    "port": DEFAULT_PORT, "stations": {}, "default_route": [],
+    "budget": {"run_usd": 1, "day_usd": 10},
+    "review": {"every_s": 1200, "command": [], "max_rescues": 2},
+    "station_stop_after": 3, "git": None,
+}
+REPO_DIR = Path(__file__).resolve().parent.parent
+GITIGNORE_LINES = ("run/", "ledger/.lock", "__pycache__/", "*.pyc", ".pytest_cache/")
+ANSWER_REFUSED = "answers are given on the page"
+
+
+class CliError(Exception):
+    """A user-facing error: one line on stderr, exit 1."""
+
+
+def resolve_root(explicit, cwd=None):
+    """--root, else FACTORY_ROOT, else the nearest parent folder with factory.json, else cwd."""
+    if explicit:
+        return os.path.abspath(explicit)
+    env = os.environ.get("FACTORY_ROOT")
+    if env:
+        return os.path.abspath(env)
+    here = Path(cwd or os.getcwd()).resolve()
+    for folder in (here, *here.parents):
+        if (folder / "factory.json").is_file():
+            return str(folder)
+    return str(here)
+
+
+def _read_events(source):
+    """Events from a file or from stdin ('-'); a list or one object, as a list of dicts."""
+    try:
+        text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CliError(f"cannot read {source}: {exc}") from None
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise CliError(f"{source} is not JSON: {exc}") from None
+    items = data if isinstance(data, list) else [data]
+    if not items:
+        raise CliError("no events in the input")
+    for item in items:
+        if not isinstance(item, dict):
+            raise CliError("every event must be an object")
+        if item.get("type") == "answer":
+            raise CliError(ANSWER_REFUSED)
+    return items
+
+
+def _append(root, events):
+    """Append events as the cli and return how many were written."""
+    try:
+        return len(ledger.append(root, events, by="cli"))
+    except ledger.LedgerError as exc:
+        raise CliError(str(exc)) from None
+
+
+def _load_config(root):
+    """factory.json as a dict, or CliError."""
+    try:
+        return conveyor.load_config(root)
+    except ValueError as exc:
+        raise CliError(str(exc)) from None
+
+
+def _state(root):
+    """Ledger state; a ledger error is a CliError."""
+    state = ledger.load(root)
+    if state["error"] is not None:
+        raise CliError(f"ledger error: {state['error']}")
+    return state
+
+
+def _problems(root):
+    """Every problem in factory.json and the ledger, as lines. Empty means OK."""
+    path = Path(root, "factory.json")
+    if not path.is_file():
+        return [f"no factory.json in {root}"]
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"factory.json cannot be read: {exc}"]
+    if not isinstance(config, dict):
+        return ["factory.json must hold an object"]
+    out = [f"unknown key {key!r}" for key in config if key not in CONFIG_KEYS]
+    stations = config.get("stations") or {}
+    if not isinstance(stations, dict):
+        return out + ["stations must be an object"]
+    for sid, spec in stations.items():
+        out += _station_problems(root, sid, spec)
+    for sid in config.get("default_route") or []:
+        if sid not in stations:
+            out.append(f"unknown station {sid!r} in default_route")
+    out += _git_problems(config.get("git"))
+    state = ledger.load(root)
+    if state["error"] is not None:
+        out.append(f"ledger error: {state['error']}")
+    return out
+
+
+def _station_problems(root, sid, spec):
+    """Problems of one station."""
+    if not isinstance(spec, dict):
+        return [f"station {sid} must be an object"]
+    out = [f"station {sid}: unknown key {key!r}" for key in spec if key not in STATION_KEYS]
+    if spec.get("kind", "script") not in STATION_KINDS:
+        out.append(f"station {sid}: kind must be script, agent or human")
+    if spec.get("kind") != "human" and not (spec.get("command") or spec.get("checks")
+                                            or spec.get("builtin")):
+        out.append(f"station {sid} has no command, checks or builtin")
+    if spec.get("wip", DEFAULT_WIP) < 1:
+        out.append(f"station {sid}: wip must be at least 1")
+    prompt = spec.get("prompt")
+    if prompt and not Path(root, prompt).is_file():
+        out.append(f"station {sid}: prompt file missing: {prompt}")
+    if spec.get("builtin") not in (None, "merge"):
+        out.append(f"station {sid}: builtin must be merge")
+    return out
+
+
+def _git_problems(git):
+    """Problems of the git section (null is allowed)."""
+    if git is None:
+        return []
+    if not isinstance(git, dict) or not git.get("base") or not git.get("integration"):
+        return ["git must be null or hold base and integration"]
+    if git["integration"] in gitwork.PROTECTED_BRANCHES:
+        return [f"git integration branch cannot be {git['integration']}"]
+    if git["integration"] == git["base"]:
+        return ["git integration branch must differ from base"]
+    return []
+
+
+def _cap(fixed, sections, limit):
+    """Fixed lines, then the sections; each section is cut so the total stays within limit."""
+    room = limit - len(fixed)
+    shown = [list(lines) for _label, lines in sections]
+    cut = [0] * len(sections)
+
+    def total():
+        return sum(len(part) + (1 if cut[i] else 0) for i, part in enumerate(shown))
+
+    while total() > room:
+        longest = max(range(len(shown)), key=lambda k: len(shown[k]))
+        if not shown[longest]:
+            break
+        shown[longest].pop()
+        cut[longest] += 1
+    out = list(fixed)
+    for i, (label, _lines) in enumerate(sections):
+        out += shown[i]
+        if cut[i]:
+            out.append(f"... {cut[i]} more {label} not shown")
+    return out
+
+
+def _tail_last(check):
+    """Last non-empty line of a check's tail."""
+    lines = [line.strip() for line in (check.get("tail") or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _last_run(state, unit_id):
+    """The newest run of a unit, or None."""
+    runs = [run for run in state["runs"] if run["unit"] == unit_id]
+    return runs[-1] if runs else None
+
+
+def _status_lines(state, config):
+    """The lines of the status command."""
+    units = state["units"]
+    left = [u for u in units if u["state"] not in ("done", "dropped")]
+    counts = {}
+    for unit in units:
+        counts[unit["state"]] = counts.get(unit["state"], 0) + 1
+    fixed = [f"units: {len(left)} left of {len(units)}",
+             "states: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none")]
+    stations = []
+    for sid, spec in (config.get("stations") or {}).items():
+        busy = sum(1 for u in units if u["state"] == "working" and _station_of(u) == sid)
+        queue = sum(1 for u in units if u["state"] == "ready" and _station_of(u) == sid)
+        wip = spec.get("wip", DEFAULT_WIP)
+        paused = (state["stations"].get(sid) or {}).get("paused") is True
+        stations.append(f"{sid}: busy {busy}/{wip}, queue {queue}" + (", paused" if paused else ""))
+    stopped = []
+    for unit in units:
+        if unit["state"] != "stopped":
+            continue
+        last = unit.get("last_fail") or {}
+        run = _last_run(state, unit["id"])
+        station = last.get("station") or _station_of(unit)
+        names = ", ".join(c["name"] for c in last.get("checks") or []) or "none"
+        tail = _tail_last(last["checks"][0]) if last.get("checks") else ""
+        stopped.append(f"stopped {unit['id']} at {station} run {run['run'] if run else '-'}: "
+                       f"rescues {unit['rescues']}, failed checks {names}, "
+                       f"last line '{tail}', retry note {unit.get('goto_note') or '-'}")
+    asks = [f"ask {a['id']}: {a['title']}" for a in state["asks"] if a["state"] == "open"]
+    texts = []
+    for decision in state["decisions"]:
+        ask = next((a for a in state["asks"] if a["id"] == decision["ask"]), None)
+        if ask and ask["kind"] == "text" and ask["state"] != "open":
+            texts.append(f"answered {ask['id']}: {decision['note']}")
+    paused = [f"paused {sid}: {info.get('reason') or ''}"
+              for sid, info in state["stations"].items() if info.get("paused") is True]
+    sections = [("stations", stations), ("stopped units", stopped), ("open asks", asks),
+                ("answered text asks", texts), ("paused stations", paused)]
+    return _cap(fixed, sections, STATUS_LINES)
+
+
+def _station_of(unit):
+    """The station a unit is at, or None when it is done or dropped."""
+    route, step = unit["route"], unit["step"]
+    return route[step] if step < len(route) else None
+
+
+def _next_lines(state, config):
+    """What would start now, then the reason for every other unit left."""
+    picks = schedule.pick(state, config, time.time())
+    picked = {p["unit"] for p in picks}
+    fixed = [f"would start {p['unit']} at {p['station']}" for p in picks]
+    if not fixed:
+        fixed = ["nothing would start now"]
+    others = []
+    for unit in state["units"]:
+        if unit["id"] in picked or unit["state"] in ("done", "dropped"):
+            continue
+        others.append(f"{unit['id']}: {schedule.blocked_reason(unit, state, config)}")
+    return _cap(fixed, [("units", others)], NEXT_LINES)
+
+
+def cmd_init(args):
+    """Write factory.json, agents/, the ledger folder and the .gitignore lines."""
+    target = Path(args.path).resolve()
+    if (target / "factory.json").exists():
+        raise CliError(f"{target / 'factory.json'} exists; not overwriting")
+    target.mkdir(parents=True, exist_ok=True)
+    config = dict(STUB_CONFIG, name=target.name)
+    source = REPO_DIR / "factory.json"
+    if source.is_file():
+        config = json.loads(source.read_text(encoding="utf-8"))
+    (target / "factory.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    agents_src = REPO_DIR / "agents"
+    agents_dst = target / "agents"
+    if agents_src.is_dir() and not agents_dst.exists():
+        shutil.copytree(agents_src, agents_dst)
+    agents_dst.mkdir(exist_ok=True)
+    (target / "ledger").mkdir(exist_ok=True)
+    Path(target, "ledger", "ledger.jsonl").touch(exist_ok=True)
+    gi = target / ".gitignore"
+    have = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
+    add = [line for line in GITIGNORE_LINES if line not in have]
+    if add:
+        with open(gi, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(add) + "\n")
+    print(f"initialised {target}")
+    return 0
+
+
+def cmd_run(args, root):
+    """Check the config, then run the line."""
+    problems = _problems(root)
+    if problems:
+        for line in problems:
+            print(line)
+        return 1
+    return conveyor.Conveyor(root).run(until_idle=args.until_idle, once=args.once)
+
+
+def cmd_serve(args, root):
+    """Hand over to factory.server, which arrives in another branch."""
+    try:
+        module = importlib.import_module("factory.server")
+    except ImportError:
+        raise CliError("serve needs factory.server, which is not in this checkout") from None
+    return module.serve(root)
+
+
+def cmd_kaizen(args, root):
+    """Hand over to factory.metrics, which arrives in another branch."""
+    try:
+        module = importlib.import_module("factory.metrics")
+    except ImportError:
+        raise CliError("kaizen needs factory.metrics, which is not in this checkout") from None
+    return module.kaizen(root)
+
+
+def cmd_status(args, root):
+    """Print the status summary, or one line of JSON with --json."""
+    state = _state(root)
+    config = _load_config(root)
+    if args.json:
+        print(json.dumps({"seq": state["seq"], "units": len(state["units"]),
+                          "stopped": [u["id"] for u in state["units"] if u["state"] == "stopped"],
+                          "open_asks": [a["id"] for a in state["asks"] if a["state"] == "open"],
+                          "paused": [s for s, i in state["stations"].items()
+                                     if i.get("paused") is True],
+                          "cost_today": state["cost_today"]}))
+        return 0
+    for line in _status_lines(state, config):
+        print(line)
+    return 0
+
+
+def cmd_next(args, root):
+    """Print what would start now and why each other unit waits."""
+    state = _state(root)
+    config = _load_config(root)
+    for line in _next_lines(state, config):
+        print(line)
+    return 0
+
+
+def cmd_check(args, root):
+    """Validate factory.json and the ledger."""
+    problems = _problems(root)
+    if not problems:
+        print("OK")
+        return 0
+    for line in problems:
+        print(line)
+    return 1
+
+
+def cmd_add(args, root):
+    """Append goal and unit events from a file or stdin."""
+    events = _read_events(args.source)
+    written = _append(root, events)
+    print(f"added {written} event(s)")
+    return 0
+
+
+def cmd_ask(args, root):
+    """Open asks from a file or stdin; each item must be an ask."""
+    events = _read_events(args.source)
+    for event in events:
+        event.setdefault("type", "ask")
+        if event["type"] != "ask":
+            raise CliError(f"ask takes ask events, not {event['type']!r}")
+    written = _append(root, events)
+    print(f"opened {written} ask(s)")
+    return 0
+
+
+def cmd_retry(args, root):
+    """Retry a unit from a step, with a note."""
+    event = {"type": "unit_retry", "id": args.unit, "note": args.note, "from_step": args.from_step}
+    _append(root, [event])
+    print(f"retry {args.unit}")
+    return 0
+
+
+def cmd_drop(args, root):
+    """Drop a unit, with a note."""
+    _append(root, [{"type": "unit_drop", "id": args.unit, "note": args.note}])
+    print(f"dropped {args.unit}")
+    return 0
+
+
+def cmd_close(args, root):
+    """Close an ask with an outcome."""
+    _append(root, [{"type": "ask_close", "ask": args.ask, "outcome": args.outcome}])
+    print(f"closed {args.ask}")
+    return 0
+
+
+def cmd_pause(args, root):
+    """Pause a station with a reason."""
+    _append(root, [{"type": "station", "id": args.station, "paused": True, "reason": args.reason}])
+    print(f"paused {args.station}")
+    return 0
+
+
+def cmd_resume(args, root):
+    """Resume a paused station."""
+    _append(root, [{"type": "station", "id": args.station, "paused": False, "reason": None}])
+    print(f"resumed {args.station}")
+    return 0
+
+
+def cmd_wait(args, root):
+    """Print the events after now, of the given types; exit 3 when the timeout passes first."""
+    types = [t for t in (args.types or "").split(",") if t] or None
+    seq = _state(root)["seq"]
+    found = ledger.wait(root, seq, types, args.timeout)
+    if not found:
+        return 3
+    for event in found:
+        print(json.dumps(event, separators=(",", ":")))
+    return 0
+
+
+COMMANDS = {
+    "run": cmd_run, "serve": cmd_serve, "kaizen": cmd_kaizen, "status": cmd_status,
+    "next": cmd_next, "check": cmd_check, "add": cmd_add, "ask": cmd_ask,
+    "retry": cmd_retry, "drop": cmd_drop, "close": cmd_close, "pause": cmd_pause,
+    "resume": cmd_resume, "wait": cmd_wait,
+}
+
+
+def build_parser():
+    """The argument parser; --root works before or after the command."""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--root", default=argparse.SUPPRESS, help="factory folder")
+    parser = argparse.ArgumentParser(prog="factory")
+    parser.add_argument("--root", default=None, help="factory folder")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, **kwargs):
+        return sub.add_parser(name, parents=[common], **kwargs)
+
+    init = add("init")
+    init.add_argument("path")
+    run = add("run")
+    group = run.add_mutually_exclusive_group()
+    group.add_argument("--once", action="store_true")
+    group.add_argument("--until-idle", dest="until_idle", action="store_true")
+    add("serve")
+    add("kaizen")
+    status = add("status")
+    status.add_argument("--json", action="store_true")
+    add("next")
+    add("check")
+    for name in ("add", "ask"):
+        cmd = add(name)
+        cmd.add_argument("source", help="JSON file, or - for stdin")
+    retry = add("retry")
+    retry.add_argument("unit")
+    retry.add_argument("--note", required=True)
+    retry.add_argument("--from-step", dest="from_step", type=int, default=None)
+    drop = add("drop")
+    drop.add_argument("unit")
+    drop.add_argument("--note", required=True)
+    close = add("close")
+    close.add_argument("ask")
+    close.add_argument("--outcome", required=True)
+    pause = add("pause")
+    pause.add_argument("station")
+    pause.add_argument("--reason", required=True)
+    resume = add("resume")
+    resume.add_argument("station")
+    wait = add("wait")
+    wait.add_argument("--timeout", type=float, default=DEFAULT_WAIT_S)
+    wait.add_argument("--types", default="")
+    return parser
+
+
+def main(argv=None):
+    """Run one command; return the exit code."""
+    args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        if args.command == "init":
+            return cmd_init(args)
+        root = resolve_root(args.root)
+        return COMMANDS[args.command](args, root)
+    except CliError as exc:
+        print(f"factory: {exc}", file=sys.stderr)
+        return 1
+    except (ledger.LedgerError, gitwork.GitError, ValueError, OSError) as exc:
+        print(f"factory: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
