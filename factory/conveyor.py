@@ -1,0 +1,617 @@
+"""The conveyor: one loop that decides, and worker threads that run the steps.
+
+The main thread makes every decision and writes every step end, review and
+human batch. Workers run station commands and merges, and hand their results
+back through a queue. ledger.append is locked, so on_start and on_progress may
+append from a worker.
+"""
+
+import fcntl
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from factory import gitwork, ledger, runner, schedule
+
+SLEEP_S = 1.0
+POLL_S = 0.2
+HEARTBEAT_S = 5.0
+REVIEW_TIMEOUT_S = 900
+REVIEW_GAP_S = 60
+STOP_JOIN_S = 10
+SUMMARY_CHARS = 200
+DEFAULT_EVERY_S = 1200
+
+
+def load_config(root):
+    """Return factory.json under root as a dict; raise ValueError when it cannot be read."""
+    path = Path(root) / "factory.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold a JSON object")
+    return data
+
+
+def _say(text):
+    """Print one short line for the operator."""
+    print(text, flush=True)
+
+
+def _new_run():
+    """A unique run id that fits the id pattern."""
+    return "run-" + uuid.uuid4().hex[:12]
+
+
+def _fail_end(note):
+    """The end of a step that failed before or without a process."""
+    return {"result": "fail", "checks": [], "cost_usd": 0.0, "note": note}
+
+
+def _step_start_event(job, pid, pid_start):
+    """The step_start event of a job."""
+    return {"type": "step_start", "unit": job["unit"], "step": job["step"],
+            "station": job["station"], "run": job["run"], "attempt": job["attempt"],
+            "pid": pid, "pid_start": pid_start}
+
+
+def _nearest_agent(route, step, stations):
+    """Index of the nearest earlier agent station, else 0."""
+    for index in range(step - 1, -1, -1):
+        if stations.get(route[index], {}).get("kind") == "agent":
+            return index
+    return 0
+
+
+def _goto(job, cfg, result):
+    """Where a unit goes after a step ends, by the contract rules."""
+    step, route = job["step"], job["route"]
+    if result == "pass":
+        return step + 1
+    if result == "lost":
+        return step
+    if job["attempt"] > cfg.get("retries", 1):
+        return None
+    target = cfg.get("on_fail")
+    if target in route and route.index(target) < step:
+        return route.index(target)
+    return step
+
+
+def _approve_ask(unit, station, ask_id):
+    """The ask that a unit arriving at a human station opens, or re-opens as a new revision."""
+    title = f"{unit.get('title') or unit['id']} at {station}"
+    return {"type": "ask", "id": ask_id, "title": title[:120],
+            "question": "Pass this unit on, or send it back with a note?", "kind": "approve",
+            "files": [], "unit": unit["id"]}
+
+
+def summary_of(text):
+    """The review summary: the text after REVIEW: on the last line, else the first 200 characters."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "no summary"
+    last = lines[-1]
+    if "REVIEW:" in last:
+        after = last.split("REVIEW:", 1)[1].strip()
+        if after:
+            return after
+    return text.strip()[:SUMMARY_CHARS] or "no summary"
+
+
+class Conveyor:
+    """Runs the factory line for one root."""
+
+    def __init__(self, root):
+        self.root = os.fspath(root)
+        self.config = load_config(self.root)
+        self.stations = self.config.get("stations") or {}
+        self.git = self.config.get("git")
+        self.review_cfg = self.config.get("review") or {}
+        self.stop_after = self.config.get("station_stop_after", 3)
+        self.jobs = {}
+        self.results = queue.Queue()
+        self.pending = []
+        self.streak = {}
+        self.review_job = None
+        self.stopping = False
+        self.recovered = False
+        self.complained = None
+        self.beat_at = None
+        self.seen_stopped = set()
+        self.seen_text = set()
+        self.paused_now = False
+        self.last_review_at = None
+        self.last_review_seq = 0
+        self.started_at = time.time()
+
+    # Loop
+
+    def run(self, until_idle=False, once=False):
+        """Run the line; return the exit code (2 when another conveyor holds the root)."""
+        lock = self._lock()
+        if lock is None:
+            print("another conveyor is already running on this root", file=sys.stderr)
+            return 2
+        old = self._signals()
+        try:
+            self._loop(until_idle, once)
+        finally:
+            self._shutdown()
+            for sig, handler in old:
+                signal.signal(sig, handler)
+            lock.close()
+        return 0
+
+    def _lock(self):
+        """Take the root's conveyor lock; return the open file, or None when another holds it."""
+        path = Path(self.root, "run", "conveyor.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return handle
+
+    def _signals(self):
+        """Stop cleanly on SIGINT and SIGTERM; only the main thread may set handlers."""
+        if threading.current_thread() is not threading.main_thread():
+            return []
+
+        def stop(signum, frame):
+            self.stopping = True
+
+        return [(sig, signal.signal(sig, stop)) for sig in (signal.SIGINT, signal.SIGTERM)]
+
+    def _loop(self, until_idle, once):
+        """Turn the line until stopped, idle (until_idle), or after one turn (once)."""
+        while not self.stopping:
+            self._beat()
+            started = self._safe_turn()
+            if once:
+                self._drain()
+                return
+            if until_idle and self._quiet(started):
+                return
+            self._sleep()
+
+    def _safe_turn(self):
+        """One turn; an exception is printed and counts as activity, so the loop goes on."""
+        try:
+            return self._turn()
+        except Exception as exc:  # one bad unit must not stop the line
+            _say(f"conveyor error: {exc}")
+            return 1
+
+    def _quiet(self, started):
+        """True when nothing started, ran, waited to be written, or is due for review."""
+        return not started and not self.jobs and not self.pending and self.review_job is None
+
+    def _drain(self):
+        """Wait for the steps and review that this run started, writing their ends."""
+        while (self.jobs or self.pending or self.review_job) and not self.stopping:
+            self._beat()
+            self._collect(POLL_S)
+
+    def _sleep(self):
+        """Wait up to SLEEP_S, waking early when the ledger or a finished step moves."""
+        seq = ledger.load(self.root)["seq"]
+        end = time.monotonic() + SLEEP_S
+        while not self.stopping and self.results.empty():
+            left = end - time.monotonic()
+            if left <= 0 or ledger.wait(self.root, seq, None, min(POLL_S, left)):
+                return
+
+    def _beat(self):
+        """Write run/conveyor.json every HEARTBEAT_S seconds."""
+        now = time.monotonic()
+        if self.beat_at is not None and now - self.beat_at < HEARTBEAT_S:
+            return
+        self.beat_at = now
+        path = Path(self.root, "run", "conveyor.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": os.getpid(), "ts": time.time()}), encoding="utf-8")
+
+    def _shutdown(self):
+        """Kill running steps and reviews, record unfinished steps as lost, remove the heartbeat."""
+        for job in list(self.jobs.values()):
+            if job["proc"]:
+                runner.kill_group(*job["proc"])
+        if self.review_job is not None and self.review_job["proc"]:
+            runner.kill_group(*self.review_job["proc"])
+        for job in list(self.jobs.values()):
+            if job["thread"] is not None:
+                job["thread"].join(STOP_JOIN_S)
+        if self.review_job is not None and self.review_job["thread"] is not None:
+            self.review_job["thread"].join(STOP_JOIN_S)
+        while True:  # results of stopped steps are not trusted: each one is recorded as lost
+            try:
+                self.results.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            done_runs = {item["job"]["run"] for item in self.pending if "job" in item}
+            lost = {"result": "lost", "checks": [], "cost_usd": 0.0, "note": "conveyor stopped"}
+            self.pending += [{"job": job, "end": lost} for job in list(self.jobs.values())
+                             if job["run"] not in done_runs]
+            self._collect()
+        except Exception as exc:
+            _say(f"could not record stopped steps: {exc}")
+        Path(self.root, "run", "conveyor.json").unlink(missing_ok=True)
+
+    # One turn
+
+    def _turn(self):
+        """One pass of the line: write ends, end lost runs, pause, humans, start, review."""
+        self._collect()
+        if not self.recovered:
+            self.recovered = self._recover()
+            if not self.recovered:
+                return 0
+        state = self._load()
+        if state is None:
+            return 0
+        self._line_stop(state)
+        self._humans(state)
+        state = self._load()
+        if state is None:
+            return 0
+        started = self._start(state)
+        if self._review(state):
+            started += 1
+        return started
+
+    def _load(self):
+        """The ledger state, or None (said once) when the ledger has an error."""
+        state = ledger.load(self.root)
+        if state["error"] is not None:
+            if state["error"] != self.complained:
+                _say(f"ledger error, nothing starts until it is fixed: {state['error']}")
+                self.complained = state["error"]
+            return None
+        self.complained = None
+        return state
+
+    def _append(self, events):
+        """Append events as the conveyor."""
+        return ledger.append(self.root, events, by="conveyor")
+
+    def _recover(self):
+        """End every run the ledger still holds open as lost, after killing its group. True when done."""
+        state = self._load()
+        if state is None:
+            return False
+        open_runs = [run for run in state["runs"] if run["ended"] is None]
+        if not open_runs:
+            return True
+        events = []
+        for run in open_runs:
+            if run["pid"] is not None and run["pid_start"] is not None:
+                runner.kill_group(run["pid"], str(run["pid_start"]))
+            events.append({"type": "step_end", "run": run["run"], "result": "lost", "checks": [],
+                           "cost_usd": 0.0, "note": "conveyor restarted", "goto": run["step"]})
+        try:
+            self._append(events)
+        except ledger.LedgerError as exc:
+            _say(f"cannot end open runs yet: {exc}")
+            return False
+        _say(f"ended {len(events)} open run(s) as lost")
+        return True
+
+    # Finished steps and reviews
+
+    def _collect(self, wait_s=0.0):
+        """Write every finished step and review; the ones the ledger refuses wait for the next pass."""
+        try:
+            if wait_s:
+                self.pending.append(self.results.get(timeout=wait_s))
+            else:
+                self.pending.append(self.results.get_nowait())
+        except queue.Empty:
+            pass
+        while True:
+            try:
+                self.pending.append(self.results.get_nowait())
+            except queue.Empty:
+                break
+        retry = []
+        for item in self.pending:
+            if not self._write_item(item):
+                retry.append(item)
+        self.pending = retry
+
+    def _write_item(self, item):
+        """Write one finished step or review; False when the ledger refuses for now."""
+        try:
+            if "review" in item:
+                return self._write_review(item["review"])
+            return self._write_end(item["job"], item["end"])
+        except (ledger.LedgerError, OSError):
+            return False
+
+    def _write_end(self, job, end):
+        """Commit and check must_change, then write the step end (and its start if none was written)."""
+        cfg = self.stations.get(job["station"], {})
+        if end["result"] == "pass" and job["commit"]:
+            end = self._commit(job, end)
+        record = {"type": "step_end", "run": job["run"], "result": end["result"],
+                  "checks": end["checks"], "cost_usd": float(end["cost_usd"]),
+                  "note": end["note"], "goto": _goto(job, cfg, end["result"])}
+        events = [] if job["started"] else [_step_start_event(job, os.getpid(), None)]
+        self._append(events + [record])
+        self.jobs.pop(job["run"], None)
+        if end["result"] == "pass":
+            self.streak.pop(job["station"], None)
+        elif end["result"] == "fail":
+            self.streak.setdefault(job["station"], set()).add(job["unit"])
+        _say(f"end {job['unit']} at {job['station']}: {end['result']}"
+             + (f" ({end['note']})" if end["note"] else ""))
+        return True
+
+    def _commit(self, job, end):
+        """Commit the agent's work and check must_change; a git error or no change fails the step."""
+        unit = job["unit"]
+        cfg = self.stations.get(job["station"], {})
+        try:
+            dirty = gitwork.changed(self.root, unit)
+            if cfg.get("must_change") and not (dirty or self._ahead(unit)):
+                return dict(end, result="fail", note="no change against the integration branch")
+            gitwork.commit_all(self.root, unit, f"{unit}: {job['title']}")
+        except (gitwork.GitError, ValueError) as exc:
+            return dict(end, result="fail", note=str(exc))
+        return end
+
+    def _ahead(self, unit):
+        """True when the unit branch has commits that the integration branch lacks."""
+        integration = self.git["integration"]
+        result = subprocess.run(
+            ["git", "-C", self.root, "rev-list", "--count",
+             f"refs/heads/{integration}..refs/heads/unit/{unit}"],
+            capture_output=True, text=True)
+        return result.returncode == 0 and result.stdout.strip() not in ("", "0")
+
+    def _write_review(self, data):
+        """Write the review event and remember where the ledger stood after it."""
+        job = data["job"]
+        written = self._append([{"type": "review", "seq_seen": job["seq_seen"],
+                                 "summary": data["summary"], "cost_usd": data["cost"]}])
+        self.last_review_seq = written[0]["seq"]
+        self.review_job = None
+        _say(f"review: {data['summary']}")
+        return True
+
+    # Line stop and humans
+
+    def _line_stop(self, state):
+        """Pause a station after station_stop_after different units failed in a row there."""
+        for station, units in list(self.streak.items()):
+            if len(units) < self.stop_after:
+                continue
+            if (state["stations"].get(station) or {}).get("paused"):
+                continue
+            reason = f"{len(units)} units failed in a row: {', '.join(sorted(units))}"
+            self._append([{"type": "station", "id": station, "paused": True, "reason": reason}])
+            self.streak.pop(station, None)
+            self.paused_now = True
+            _say(f"paused {station}: {reason}")
+
+    def _humans(self, state):
+        """Open an ask for each unit that arrived at a human station; pass the answered ones."""
+        asks = {ask["id"]: ask for ask in state["asks"]}
+        for unit in state["units"]:
+            if unit["state"] not in ("ready", "needs_human") or unit["step"] >= len(unit["route"]):
+                continue
+            station = unit["route"][unit["step"]]
+            if self.stations.get(station, {}).get("kind") != "human":
+                continue
+            ask_id = (unit["id"] + "-" + station)[:64]
+            ask = asks.get(ask_id)
+            try:
+                if ask is None or ask.get("unit") != unit["id"] or ask["state"] == "closed":
+                    self._append([_approve_ask(unit, station, ask_id)])
+                elif ask["state"] == "answered" and unit["state"] == "ready":
+                    self._pass_human(unit, station, ask, state["decisions"])
+            except ledger.LedgerError as exc:
+                _say(f"{unit['id']} at {station}: {exc}")
+
+    def _pass_human(self, unit, station, ask, decisions):
+        """Write the one batch that passes a unit (yes) or sends it back (change)."""
+        note = next((d["note"] for d in decisions
+                     if d["ask"] == ask["id"] and d["rev"] == ask["rev"]), "")
+        step, route = unit["step"], unit["route"]
+        run = _new_run()
+        if ask["answer"] == "yes":
+            result, goto = "pass", step + 1
+        else:
+            result, goto = "fail", _nearest_agent(route, step, self.stations)
+        job = {"unit": unit["id"], "station": station, "step": step, "attempt": 1, "run": run}
+        self._append([
+            _step_start_event(job, None, None),
+            {"type": "step_end", "run": run, "result": result, "checks": [], "cost_usd": 0.0,
+             "note": note, "goto": goto},
+            {"type": "ask_close", "ask": ask["id"], "outcome": ask["answer"]},
+        ])
+        _say(f"{unit['id']} at {station}: {ask['answer']}")
+
+    # Starting steps
+
+    def _start(self, state):
+        """Start the steps the scheduler picks, skipping units already in a worker; return the count."""
+        reserved = {job["unit"] for job in self.jobs.values()}
+        view = dict(state, units=[dict(u, state="working") if u["id"] in reserved else u
+                                  for u in state["units"]])
+        picks = schedule.pick(view, self.config, time.time())
+        by_id = {u["id"]: u for u in state["units"]}
+        for pick in picks:
+            self._start_step(by_id[pick["unit"]], pick["step"], pick["station"])
+        return len(picks)
+
+    def _start_step(self, unit, step, station):
+        """Prepare one step, then start it in a worker; a failed preparation becomes a failed step."""
+        cfg = self.stations[station]
+        job = {"run": _new_run(), "unit": unit["id"], "title": unit.get("title") or "",
+               "route": list(unit["route"]), "step": step, "station": station,
+               "attempt": unit["attempt"], "started": False, "proc": None, "commit": False,
+               "thread": None}
+        self.jobs[job["run"]] = job
+        try:
+            if cfg.get("builtin") == "merge":
+                self._append([_step_start_event(job, os.getpid(), None)])
+                job["started"] = True
+                self._launch(job, self._work_merge, cfg)
+            else:
+                cwd = self._prepare(job, cfg.get("kind", "script"))
+                self._launch(job, self._work_step, unit, cwd)
+        except Exception as exc:  # the step fails; the line goes on
+            self.pending.append({"job": job, "end": _fail_end(str(exc))})
+
+    def _prepare(self, job, kind):
+        """Make the unit's worktree, and refresh it before an agent step; None when git is off."""
+        if not self.git:
+            return None
+        job["commit"] = kind == "agent"
+        unit = job["unit"]
+        path = gitwork.ensure(self.root, unit)
+        if kind == "agent" and not gitwork.changed(self.root, unit):
+            note = gitwork.refresh(self.root, unit)
+            if note:
+                _say(f"{unit}: {note}")
+        return path
+
+    def _launch(self, job, target, *args):
+        """Start the worker thread of a job."""
+        thread = threading.Thread(target=target, args=(job, *args), daemon=True)
+        job["thread"] = thread
+        thread.start()
+        _say(f"start {job['unit']} at {job['station']}")
+
+    # Workers
+
+    def _work_step(self, job, unit, cwd):
+        """Worker: run the station's command and checks, then hand the end back."""
+        def progress(done, total, note):
+            self._progress(job, done, total, note)
+
+        def started(pid, pid_start):
+            self._on_start(job, pid, pid_start)
+
+        try:
+            end = runner.run_step(self.root, self.config, unit, job["station"], job["run"],
+                                  progress, worktree=cwd, on_start=started)
+        except Exception as exc:
+            end = _fail_end(f"step raised: {exc}")
+        self.results.put({"job": job, "end": end})
+
+    def _work_merge(self, job, cfg):
+        """Worker: merge the unit into the integration branch and run the checks there."""
+        log = os.path.join(self.root, "run", "logs", f"{job['run']}.log")
+
+        def checks(items, cwd):
+            return runner.run_checks(items, cwd, self.root, job["unit"], log)
+
+        try:
+            result = gitwork.merge(self.root, job["unit"], cfg.get("checks") or [], checks)
+            end = {"result": "pass" if result["ok"] else "fail", "checks": result["checks"],
+                   "cost_usd": 0.0, "note": result["note"]}
+        except Exception as exc:
+            end = _fail_end(str(exc))
+        self.results.put({"job": job, "end": end})
+
+    def _on_start(self, job, pid, pid_start):
+        """Record a step's process; if the record is refused, the process is killed.
+
+        pid_start is the /proc text of the process; the ledger keeps it as an integer.
+        """
+        try:
+            stored = None if pid_start is None else int(pid_start)
+            self._append([_step_start_event(job, pid, stored)])
+        except (ledger.LedgerError, OSError) as exc:
+            _say(f"{job['unit']}: cannot record start: {exc}")
+            runner.kill_group(pid, pid_start)
+            return
+        job["proc"] = (pid, pid_start)
+        job["started"] = True
+
+    def _progress(self, job, done, total, note):
+        """Record a progress report of a running step; a refused one is ignored."""
+        try:
+            self._append([{"type": "progress", "run": job["run"], "done": done,
+                           "total": total, "note": note}])
+        except (ledger.LedgerError, OSError):
+            pass
+
+    # Review
+
+    def _review(self, state):
+        """Start the orchestrator review when one is due; True when it started."""
+        cfg = self.review_cfg
+        if self.review_job is not None or not cfg.get("command"):
+            return False
+        if self.last_review_seq == 0 and state["reviews"]:
+            self.last_review_seq = state["reviews"][-1]["seq"]  # the ledger remembers it
+            return False
+        day_usd = (self.config.get("budget") or {}).get("day_usd")
+        if day_usd is not None and state["cost_today"] >= day_usd:
+            return False
+        if state["seq"] <= self.last_review_seq:
+            return False
+        now = time.time()
+        if self.last_review_at is not None and now - self.last_review_at < REVIEW_GAP_S:
+            return False
+        stopped = {u["id"] for u in state["units"] if u["state"] == "stopped"}
+        texts = {a["id"] for a in state["asks"]
+                 if a["kind"] == "text" and a["state"] in ("answered", "closed")}
+        left = [u for u in state["units"] if u["state"] not in ("done", "dropped")]
+        active = any(u["state"] in ("ready", "working") for u in state["units"])
+        idle = bool(left) and not active
+        since = self.last_review_at if self.last_review_at is not None else self.started_at
+        due = (bool(stopped - self.seen_stopped) or bool(texts - self.seen_text)
+               or self.paused_now or idle or now - since >= cfg.get("every_s", DEFAULT_EVERY_S))
+        if not due:
+            return False
+        self.seen_stopped, self.seen_text, self.paused_now = stopped, texts, False
+        self.last_review_at = now
+        job = {"seq_seen": state["seq"], "proc": None, "thread": None}
+        self.review_job = job
+        thread = threading.Thread(target=self._work_review, args=(job, cfg["command"]), daemon=True)
+        job["thread"] = thread
+        thread.start()
+        _say("start review")
+        return True
+
+    def _work_review(self, job, command):
+        """Worker: run the review command with the orchestrator brief on stdin."""
+        lines = []
+
+        def on_line(stream, line):
+            if stream == "stdout":
+                lines.append(line)
+
+        def on_start(pid):
+            job["proc"] = (pid, runner._proc_start(pid))
+
+        summary, cost = "no summary", 0.0
+        try:
+            brief = Path(self.root, "agents", "orchestrator.md")
+            text_in = brief.read_text(encoding="utf-8") if brief.is_file() else ""
+            env = dict(os.environ, FACTORY_ROOT=self.root, FACTORY_ACTOR="orchestrator")
+            log = os.path.join(self.root, "run", "logs", f"review-{int(time.time() * 1000)}.log")
+            argv = runner._subst(list(command), {"root": self.root, "worktree": self.root})
+            runner._run_process(argv, self.root, env, time.monotonic() + REVIEW_TIMEOUT_S,
+                                log, "review", on_line, on_start, text_in)
+            cost, text, _is_error = runner._agent_output(lines)
+            summary = summary_of(text if text is not None else "\n".join(lines))
+        except Exception as exc:
+            summary = f"review failed: {exc}"
+        self.results.put({"review": {"job": job, "summary": summary, "cost": cost}})
