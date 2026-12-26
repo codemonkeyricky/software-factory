@@ -135,7 +135,7 @@ class Conveyor:
         self.complained = None
         self.beat_at = None
         self.seen_stopped = set()
-        self.seen_text = set()
+        self.seen_answers = set()
         self.paused_now = False
         self.review_waiting = False  # a review is due but the 60 s gap has not passed yet
         self.last_review_at = None
@@ -641,20 +641,25 @@ class Conveyor:
             return False
         now = time.time()
         stopped = {(u["id"], u["stopped_seq"]) for u in state["units"] if u["state"] == "stopped"}
-        texts = {(a["id"], a["rev"]) for a in state["asks"]
-                 if a["kind"] == "text" and a["state"] in ("answered", "closed")}
+        stopped_ids = {u["id"] for u in state["units"] if u["state"] == "stopped"}
+        human = [st for st, spec in self.stations.items() if (spec or {}).get("kind") == "human"]
+        answers = {(a["id"], a["rev"], a["answer_seq"]) for a in state["asks"]
+                   if a["state"] in ("answered", "closed")
+                   and not any(a["unit"] is not None and a["id"] == (a["unit"] + "-" + st)[:64]
+                               for st in human)
+                   and (a["kind"] == "text" or a["unit"] in stopped_ids)}
         left = [u for u in state["units"] if u["state"] not in ("done", "dropped")]
         active = any(u["state"] in ("ready", "working") for u in state["units"])
         idle = bool(left) and not active
         since = self.last_review_at if self.last_review_at is not None else self.started_at
-        due = (bool(stopped - self.seen_stopped) or bool(texts - self.seen_text)
+        due = (bool(stopped - self.seen_stopped) or bool(answers - self.seen_answers)
                or self.paused_now or idle or now - since >= cfg.get("every_s", DEFAULT_EVERY_S))
         if not due:
             return False
         if self.last_review_at is not None and now - self.last_review_at < REVIEW_GAP_S:
             self.review_waiting = True  # the line is not idle: the review runs when the gap has passed
             return False
-        self.seen_stopped, self.seen_text, self.paused_now = stopped, texts, False
+        self.seen_stopped, self.seen_answers, self.paused_now = stopped, answers, False
         self.last_review_at = now
         job = {"seq_seen": state["seq"], "proc": None, "thread": None}
         self.review_job = job

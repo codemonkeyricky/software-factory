@@ -1,5 +1,6 @@
 """Tests for the conveyor and the factory command line. Scripts only, no network, no model."""
 
+import http.client
 import io
 import json
 import os
@@ -13,6 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from factory import cli, conveyor, gitwork, ledger
+from factory.server import make_server
 
 REPO = Path(__file__).resolve().parents[1]
 PY = sys.executable
@@ -681,3 +683,131 @@ def test_no_review_or_day_cap_lets_until_idle_end(tmp_path, monkeypatch):
     line.review_cfg = {}  # no review configured
     assert line._review(capped) is False
     assert line.review_waiting is False and line._quiet(False) is True
+
+
+LIMIT_TEXT = "rescue limit reached: ask the user"
+
+
+def _cli(*args):
+    """Run the command line in-process; return (exit code, stderr)."""
+    err = io.StringIO()
+    with redirect_stderr(err), redirect_stdout(io.StringIO()):
+        code = cli.main(list(args))
+    return code, err.getvalue()
+
+
+def _post_answer(root, fields):
+    """Send an answer through the dashboard server's /api/answer path and return the status."""
+    srv = make_server(root, 0)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request("POST", "/api/answer", json.dumps(fields),
+                     {"Content-Type": "application/json"})
+        status = conn.getresponse().status
+        conn.close()
+        return status
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _stopped_unit_while_another_works(tmp_path, monkeypatch):
+    """Unit a stops at its only station; unit b works for a long time. Review command set."""
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)},
+                "slow": {"kind": "script", "command": py(SLOW)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW)})
+    add_unit(root, "a", ["bad"])
+    add_unit(root, "b", ["slow"])
+    line, thread = run_in_thread(root)
+    assert wait_for(lambda: unit_of(root, "a")["state"] == "stopped", 20)
+    assert wait_for(lambda: len(of_type(root, "review")) >= 1, 20)
+    code, err = _cli("--root", root, "ask", "--id", "a-q", "--title", "Units",
+                     "--question", "Metric or imperial?", "--kind", "choice",
+                     "--option", "metric=Metric", "--option", "imperial=Imperial",
+                     "--recommend", "metric", "--unit", "a")
+    assert code == 0, err
+    return root, line, thread
+
+
+def test_answered_choice_on_stopped_unit_starts_review_at_once(tmp_path, monkeypatch):
+    root, line, thread = _stopped_unit_while_another_works(tmp_path, monkeypatch)
+    try:
+        before = len(of_type(root, "review"))
+        ledger.append(root, [{"type": "answer", "ask": "a-q", "rev": 1, "answer": "metric",
+                              "note": ""}], by="user")
+        started = time.monotonic()
+        assert wait_for(lambda: len(of_type(root, "review")) > before, 10), \
+            "no review within 10 s of the answer"
+        assert time.monotonic() - started < 5
+    finally:
+        line.stopping = True
+        thread.join(10)
+
+
+def test_changed_answer_on_stopped_unit_starts_review_again(tmp_path, monkeypatch):
+    root, line, thread = _stopped_unit_while_another_works(tmp_path, monkeypatch)
+    try:
+        ledger.append(root, [{"type": "answer", "ask": "a-q", "rev": 1, "answer": "metric",
+                              "note": ""}], by="user")
+        assert wait_for(lambda: len(of_type(root, "review")) >= 2, 10)
+        before = len(of_type(root, "review"))
+        ledger.append(root, [{"type": "answer", "ask": "a-q", "rev": 1, "answer": "imperial",
+                              "note": ""}], by="user")
+        assert wait_for(lambda: len(of_type(root, "review")) > before, 10), \
+            "a changed answer did not start a review"
+    finally:
+        line.stopping = True
+        thread.join(10)
+
+
+def test_answer_at_a_human_station_starts_no_review(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0)
+    stations = {"review": {"kind": "human"}, "slow": {"kind": "script", "command": py(SLOW)}}
+    root = make_root(tmp_path, stations, ["review"], review={"every_s": 1200, "command": py(REVIEW)})
+    add_unit(root, "h", ["review"])
+    add_unit(root, "b", ["slow"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: any(a["id"] == "h-review" and a["state"] == "open"
+                                    for a in ledger.load(root)["asks"]), 20)
+        before = len(of_type(root, "review"))
+        ledger.append(root, [{"type": "answer", "ask": "h-review", "rev": 1, "answer": "yes",
+                              "note": ""}], by="user")
+        assert wait_for(lambda: unit_of(root, "h")["state"] == "done", 10)
+        time.sleep(2)
+        assert len(of_type(root, "review")) == before
+    finally:
+        line.stopping = True
+        thread.join(10)
+
+
+def test_user_answer_gives_a_stopped_unit_its_rescues_back(tmp_path, monkeypatch):
+    stations = {"bad": {"kind": "script", "command": py(FAIL)},
+                "ok": {"kind": "script", "command": py(PASS)}}
+    root = make_root(tmp_path, stations, ["bad"],
+                     review={"every_s": 1200, "command": [], "max_rescues": 2})
+    add_unit(root, "u", ["bad"])
+    add_unit(root, "w", ["ok"])
+    run_idle(root)
+    monkeypatch.setenv("FACTORY_ACTOR", "orchestrator")
+    for note in ("fix one", "fix two"):
+        assert _cli("--root", root, "retry", "u", "--note", note)[0] == 0
+        run_idle(root)
+    assert unit_of(root, "u")["state"] == "stopped" and unit_of(root, "u")["rescues"] == 2
+    assert _cli("--root", root, "ask", "--id", "u-ask", "--title", "Build",
+                "--question", "Metric or imperial?", "--kind", "text", "--unit", "u")[0] == 0
+    assert _cli("--root", root, "ask", "--id", "w-ask", "--title", "Other",
+                "--question", "Anything?", "--kind", "text", "--unit", "w")[0] == 0
+    code, err = _cli("--root", root, "retry", "u", "--note", "fix three")
+    assert code == 1 and LIMIT_TEXT in err
+    assert _post_answer(root, {"ask": "w-ask", "rev": 1, "answer": "text", "note": "other"}) == 200
+    code, err = _cli("--root", root, "retry", "u", "--note", "fix three")
+    assert code == 1 and LIMIT_TEXT in err, "an answer to another unit's ask reset the rescues"
+    assert _post_answer(root, {"ask": "u-ask", "rev": 1, "answer": "text",
+                               "note": "use metric"}) == 200
+    assert _cli("--root", root, "retry", "u", "--note", "use metric")[0] == 0
+    assert unit_of(root, "u")["rescues"] == 1
+

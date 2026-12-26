@@ -499,7 +499,7 @@ class _Replay:
             "kind": kind, "options": options, "recommend": event.get("recommend"),
             "files": event.get("files", []), "unit": unit_id,
             "rev": previous["rev"] + 1 if previous else 1, "rev_seq": event["seq"],
-            "answer": None, "closed": False,
+            "answer": None, "answer_seq": None, "closed": False,
         }
 
     @staticmethod
@@ -525,6 +525,10 @@ class _Replay:
         if answer in ("change", "text") and not event["note"].strip():
             raise LedgerError(f"answer {answer} needs a note")
         ask["answer"] = answer
+        ask["answer_seq"] = event["seq"]
+        unit = self.units.get(ask["unit"]) if ask["unit"] is not None else None
+        if unit is not None and self._state(unit) == "stopped":
+            unit["rescues"] = 0  # the user's decision gives a stopped unit a fresh rescue allowance
         self.decisions.append({
             "seq": event["seq"], "ts": event["ts"], "ask": ask["id"],
             "rev": event["rev"], "answer": answer, "note": event["note"],

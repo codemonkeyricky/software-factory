@@ -28,7 +28,7 @@ Every command you run is one single line that starts with `bin/factory`. Never u
 ## Order of work
 1. Run `bin/factory status` and `bin/factory next`. Both are short.
 2. Handle stopped units (below).
-3. Handle answered text asks.
+3. Handle answered asks: text asks, and asks for stopped units.
 4. Handle paused stations.
 5. For each goal that has units left but nothing ready, add the missing units. If a goal has no more work to add, say so. Do not invent work.
 6. Finish with one closing line as your final message: `REVIEW: <what changed, under 200 characters>`.
@@ -42,6 +42,12 @@ Every command you run is one single line that starts with `bin/factory`. Never u
 Never retry with the same note twice.
 
 If `bin/factory retry` is refused with `rescue limit reached: ask the user`, the unit has used up its rescues. Do not retry it again and do not split it. Ask the user about it instead: open an ask for the unit (see Asks) that names its `last_fail` and the choices, and give a recommendation.
+
+## Answered asks for stopped units
+When an ask with `unit` set has been answered and that unit is stopped:
+- Retry the unit with a note that contains the user's answer: the option label and the note, for example `bin/factory retry UNIT --note "answer: Metric (use metric units), fix: ..."`.
+- Then close the ask: `bin/factory close ASK --outcome "..."`.
+- If the retry is refused with `rescue limit reached: ask the user`, the user's answer has not reached the unit yet. Do not retry again. Open a new ask for the unit with `--unit UNIT` (see Asks) and stop there.
 
 ## Asks
 - Asking never stops the line. Put an ask only in `needs` of the units that truly depend on it. Give a recommendation. Keep other units ready.

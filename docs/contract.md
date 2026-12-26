@@ -19,7 +19,7 @@ Every module follows this file exactly. Change it here first, then in the code.
 | `step_end` | run, result `pass`/`fail`/`lost`, checks `[{name,ok,exit,seconds,tail}]`, cost_usd, note (max 20000 characters; check names 300; tails 2000, see `runner.fit_end`) |
 | `station` | id, paused, reason |
 | `ask` | id, title, question, kind `approve`/`choice`/`text`, options `[{id,label}]`, recommend, files, unit or null. Same id again is a new revision |
-| `answer` | ask, rev, answer (`yes`, `change`, an option id, or `text`), note. Last one on the current revision wins |
+| `answer` | ask, rev, answer (`yes`, `change`, an option id, or `text`), note. Last one on the current revision wins. An answer by user to an ask whose `unit` is stopped sets that unit's `rescues` to 0 |
 | `ask_close` | ask, outcome. Refused with no answer on the current revision while a unit that is not done or dropped needs it (`ask:<id>` in needs, or its `unit`) |
 | `review` | seq_seen, summary, cost_usd. `step_start`, `progress`, `step_end` and `review` are written only by `by: conveyor`; any other writer is refused |
 
@@ -31,7 +31,7 @@ Every module follows this file exactly. Change it here first, then in the code.
 - At a human station the conveyor writes the ask. `yes` passes the step; `change` needs a note and sends the unit back to the nearest earlier agent station with that note.
 - An invalid line is reported in `error`, and writers refuse to append until it is fixed. Batches are all or nothing. Appends use flock plus fsync.
 
-**`ledger.load(root)` returns:** `{"seq","error","goals":[],"units":[{...fields,"state","step","steps","attempt","rescues","progress":0..1,"run","waiting_on":[],"last_fail"}],"stations":{},"asks":[{...,"rev","state":"open"|"answered"|"closed","answer"}],"decisions":[newest first],"runs":[],"reviews":[],"cost_today"}`. Unit progress = (finished steps + reported part of the current step) / steps.
+**`ledger.load(root)` returns:** `{"seq","error","goals":[],"units":[{...fields,"state","step","steps","attempt","rescues","progress":0..1,"run","waiting_on":[],"last_fail"}],"stations":{},"asks":[{...,"rev","state":"open"|"answered"|"closed","answer","answer_seq"}],"decisions":[newest first],"runs":[],"reviews":[],"cost_today"}`. Unit progress = (finished steps + reported part of the current step) / steps.
 
 **Python interfaces:**
 - `ledger.load(root)`, `ledger.append(root, events, by)`, `ledger.wait(root, after_seq, types, timeout)`
@@ -87,10 +87,11 @@ These settle anything the parts above leave open. Where they differ, this sectio
 - When `station_stop_after` different units fail in a row at one station, with no pass between them, the conveyor pauses that station with a reason. Other stations go on. Only `resume` starts it again, and the count starts from there.
 
 **Orchestrator review**
-- Due when the ledger changed since the last `review` and one of these holds: a unit became `stopped`, a `text` ask was answered, a station was paused by the conveyor, no unit is ready or working while units are left, or `every_s` has passed. Each stop (unit id with its `stopped_seq`), each answered `text` ask (id with its revision) and each station pause counts once, so a unit that stops again after a retry gets a new review. The last review time comes from the ledger after a restart.
+- Due when the ledger changed since the last `review` and one of these holds: a unit became `stopped`, an ask was answered, a station was paused by the conveyor, no unit is ready or working while units are left, or `every_s` has passed. An answered ask counts when it is a `text` ask or names a `unit` that is `stopped`. An answer at a human station never counts. Each stop (unit id with its `stopped_seq`), each counted answer (ask id, revision and `answer_seq`) and each station pause counts once, so a unit that stops again after a retry gets a new review, and a changed answer counts again. The last review time comes from the ledger after a restart.
 - Never two at once, never when the day budget is used up, and never less than 60 s after the last one.
 - A review that is due but still inside the 60 s gap is not idle: `run --until-idle` waits for the gap, runs the review, then decides. With no review configured or the day cap reached, it ends as before.
 - It is a child process with `FACTORY_ACTOR=orchestrator`. After `max_rescues` rescues of a unit, a retry by the orchestrator is refused and the orchestrator must ask the user.
+- The user's answer is the fresh allowance: an `answer` by user to an ask whose `unit` is stopped sets that unit's `rescues` to 0, so the orchestrator may retry it again with the answer in the note. An answer to an ask for another unit does not reset it. The limit itself is unchanged.
 
 **Agents**
 - For agent stations the runner writes the prompt file to `run/prompts/<run>.md` and feeds it to the command on stdin. It holds the station prompt, then the unit's title and brief, then `last_fail` and `goto_note` if set.
