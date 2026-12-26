@@ -254,3 +254,39 @@ def test_run_checks_standalone_returns_results(tmp_path):
               {"name": "b", "command": [PY, "-c", "import sys; sys.exit(2)"]}]
     results = runner.run_checks(checks, root, root, "u1", root / "run" / "logs" / "x.log")
     assert [r["ok"] for r in results] == [True, False]
+
+
+def test_note_and_check_name_fit_the_ledger_limits(tmp_path):
+    root = _root(tmp_path)
+    long_line = "print('x' * 30000); import sys; sys.exit(3)"
+    res = _step(root, {"kind": "script", "command": [PY, "-c", long_line]})
+    assert res["result"] == "fail"
+    assert len(res["note"]) <= runner.NOTE_CHARS
+    checks = [{"name": "n" * 400, "command": [PY, "-c", "import sys; sys.exit(1)"]}]
+    res = _step(root, {"kind": "script", "command": [PY, "-c", "pass"], "checks": checks})
+    assert len(res["checks"][0]["name"]) <= runner.NAME_CHARS
+    assert len(res["note"]) <= runner.NOTE_CHARS
+
+
+def test_on_start_is_called_for_the_command_and_each_check(tmp_path):
+    root = _root(tmp_path)
+    seen = []
+    checks = [{"name": "c1", "command": [PY, "-c", "pass"]},
+              {"name": "c2", "command": [PY, "-c", "pass"]}]
+    res = _step(root, {"kind": "script", "command": [PY, "-c", "pass"], "checks": checks},
+                on_start=lambda pid, start: seen.append((pid, start)))
+    assert res["result"] == "pass"
+    assert len(seen) == 3
+    assert all(pid > 0 and start for pid, start in seen)
+
+
+def test_run_checks_reports_each_check_process(tmp_path):
+    root = _root(tmp_path)
+    seen = []
+    checks = [{"name": "c1", "command": [PY, "-c", "pass"]},
+              {"name": "c2", "command": [PY, "-c", "pass"]}]
+    results = runner.run_checks(checks, str(root), str(root), "u1", str(root / "check.log"),
+                                on_start=lambda pid, start: seen.append((pid, start)))
+    assert [r["ok"] for r in results] == [True, True]
+    assert len(seen) == 2
+    assert all(pid > 0 and start for pid, start in seen)

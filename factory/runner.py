@@ -9,6 +9,8 @@ import threading
 import time
 
 TAIL_CHARS = 2000
+NOTE_CHARS = 20000  # the ledger's limit for a note
+NAME_CHARS = 300  # the ledger's limit for a check name
 PROGRESS_EVERY_S = 2.0
 KILL_GRACE_S = 5.0
 PROGRESS_RE = re.compile(r"FACTORY-PROGRESS ([0-9]+)/([0-9]+)(?: (.*))?$")
@@ -43,7 +45,7 @@ def run_step(root, config, unit, station, run, on_progress, worktree=None, on_st
     values = {"unit": unit_id, "root": root, "worktree": cwd, "prompt_file": prompt_file}
     log_path = os.path.join(root, "run", "logs", f"{run}.log")
     deadline = time.monotonic() + spec.get("timeout_s", 1800)
-    once = _once(on_start)
+    report = _report(on_start)
     throttle = _Throttle(on_progress)
     stdout_lines = []
 
@@ -58,7 +60,7 @@ def run_step(root, config, unit, station, run, on_progress, worktree=None, on_st
     if command:
         stdin_text = _read_text(prompt_file) if agent else None
         out = _run_process(_subst(command, values), cwd, env, deadline, log_path,
-                           "command", on_line, once, stdin_text)
+                           "command", on_line, report, stdin_text)
         throttle.flush()
         if agent:
             cost, agent_text, is_error = _agent_output(stdout_lines)
@@ -71,17 +73,20 @@ def run_step(root, config, unit, station, run, on_progress, worktree=None, on_st
         if out["rc"] != 0:
             return _result("fail", note=_exit_note(out), cost=cost)
     checks, checks_timed_out = _run_check_list(
-        spec.get("checks") or [], cwd, root, unit_id, log_path, deadline, env, once)
+        spec.get("checks") or [], cwd, root, unit_id, log_path, deadline, env, report)
     return _verdict(checks, checks_timed_out, is_error, _blocked_line(agent_text), cost)
 
 
-def run_checks(checks, cwd, root, unit_id, log_path, deadline=None, env=None):
-    """Run checks in order, all of them unless the deadline passes, and return their results."""
+def run_checks(checks, cwd, root, unit_id, log_path, deadline=None, env=None, on_start=None):
+    """Run checks in order, all of them unless the deadline passes, and return their results.
+
+    on_start(pid, pid_start) is called for each check process as it starts.
+    """
     root = os.fspath(root)
     if env is None:
         env = _child_env(root, unit_id, {})
     results, _timed_out = _run_check_list(
-        checks, os.fspath(cwd), root, unit_id, log_path, deadline, env, None)
+        checks, os.fspath(cwd), root, unit_id, log_path, deadline, env, _report(on_start))
     return results
 
 
@@ -97,8 +102,16 @@ def kill_group(pid, pid_start):
 
 
 def _result(result, note="", checks=None, cost=0.0):
-    """Build the step result dict."""
-    return {"result": result, "checks": checks or [], "cost_usd": float(cost), "note": note}
+    """Build the step result dict, with its text cut to the ledger's limits."""
+    return fit_end({"result": result, "checks": checks or [], "cost_usd": float(cost),
+                    "note": note})
+
+
+def fit_end(end):
+    """Return a copy of a step result with the note, check names and tails cut to the ledger's limits."""
+    checks = [dict(c, name=str(c.get("name", ""))[:NAME_CHARS],
+                   tail=str(c.get("tail", ""))[-TAIL_CHARS:]) for c in end.get("checks") or []]
+    return dict(end, note=str(end.get("note") or "")[:NOTE_CHARS], checks=checks)
 
 
 def _verdict(checks, timed_out, is_error, blocked, cost):
@@ -177,16 +190,13 @@ class _Throttle:
             self.emit(*value)
 
 
-def _once(on_start):
-    """Wrap on_start so it is called once, with (pid, pid_start)."""
+def _report(on_start):
+    """Wrap on_start so each process started by _run_process is reported as (pid, pid_start)."""
     if on_start is None:
         return None
-    fired = []
 
     def call(pid):
-        if not fired:
-            fired.append(pid)
-            on_start(pid, _proc_start(pid))
+        on_start(pid, _proc_start(pid))
 
     return call
 

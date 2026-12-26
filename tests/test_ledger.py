@@ -182,6 +182,14 @@ CASES = [
                  id="ask-close-unknown"),
     pytest.param([BASE], ("conveyor", [ask_event("c", kind="choice")]), "needs options",
                  id="choice-without-options"),
+    pytest.param([BASE, RUN_A], ("user", [end("r1", "lost", 0)]), "only the conveyor writes",
+                 id="user-writes-step-end"),
+    pytest.param([BASE], ("orchestrator", [start("r1", "a", 0, "build")]),
+                 "only the conveyor writes", id="orchestrator-writes-step-start"),
+    pytest.param([BASE], ("cli", [progress("r1")]), "only the conveyor writes",
+                 id="cli-writes-progress"),
+    pytest.param([BASE], ("conveyor", [goal("g2\n")]), "bad format",
+                 id="id-ends-in-newline"),
 ]
 
 
@@ -406,7 +414,7 @@ def _worker(root, wid):
     """Append 50 review events one at a time from a separate process."""
     for index in range(50):
         event = {"type": "review", "seq_seen": 0, "summary": f"{wid}-{index}", "cost_usd": 0.0}
-        ledger.append(root, [event], "cli")
+        ledger.append(root, [event], "conveyor")  # only the conveyor writes reviews
 
 
 def test_eight_processes_append_whole_lines(root):
@@ -431,7 +439,7 @@ def test_wait_returns_new_events_and_times_out(root):
     assert ledger.wait(root, 0, None, 0.0)[0]["type"] == "goal"
     assert ledger.wait(root, 1, None, 0.2) == []
     review = {"type": "review", "seq_seen": 0, "summary": "later", "cost_usd": 0.0}
-    timer = threading.Timer(0.3, add, args=(root, [review], "cli"))
+    timer = threading.Timer(0.3, add, args=(root, [review], "conveyor"))
     timer.start()
     found = ledger.wait(root, 1, ["review"], 5)
     timer.join()
@@ -454,3 +462,51 @@ def test_twenty_thousand_events_load_under_three_seconds(root):
     assert state["error"] is None and state["seq"] == 20000
     assert len(state["reviews"]) == 19999
     assert elapsed < 3.0, f"load took {elapsed:.2f} s"
+
+
+def ask_state(root, aid):
+    """The state of one ask in the view: open, answered or closed."""
+    return next(a["state"] for a in ledger.load(root)["asks"] if a["id"] == aid)
+
+
+def test_ask_close_needs_an_answer_unless_nothing_waits_on_it(root):
+    add(root, [goal(), unit("a", ["build"], needs=["ask:q"]), ask_event("q"), ask_event("r")])
+    with pytest.raises(LedgerError, match="has no answer"):
+        add(root, [ask_close("q")], "conveyor")
+    add(root, [ask_close("r")], "conveyor")
+    assert ask_state(root, "r") == "closed"
+    assert ask_state(root, "q") == "open"
+
+
+def test_stale_human_ask_is_closed_and_refuses_answers_until_a_new_revision(root):
+    add(root, [goal(), unit("a", ["build", "ship"])])
+    add(root, [start("r1", "a", 0, "build"), end("r1", "pass", 1)])
+    add(root, [ask_event("a-ship", uid="a")])
+    assert ask_state(root, "a-ship") == "open"
+    add(root, [retry("a", 0, "rebuild")], "orchestrator")
+    assert ask_state(root, "a-ship") == "closed"
+    with pytest.raises(LedgerError, match="is closed"):
+        add(root, [answer("a-ship", 1, "yes")], "user")
+    add(root, [start("r2", "a", 0, "build"), end("r2", "pass", 1)])
+    assert unit_state(root, "a")["state"] == "needs_human"
+    with pytest.raises(LedgerError, match="has no answered ask"):
+        add(root, [start("r3", "a", 1, "ship", pid=None, pid_start=None)], "conveyor")
+    add(root, [ask_event("a-ship", uid="a")])
+    add(root, [answer("a-ship", 2, "yes")], "user")
+    add(root, [start("r3", "a", 1, "ship", pid=None, pid_start=None)], "conveyor")
+    assert unit_state(root, "a")["state"] == "working"
+
+
+def test_failed_write_cuts_the_batch_back_to_its_old_length(root, monkeypatch):
+    add(root, [goal()])
+    before = ledger_bytes(root)
+
+    def no_space(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ledger.os, "fsync", no_space)
+    with pytest.raises(OSError):
+        add(root, [unit("a", ["build"])])
+    monkeypatch.undo()
+    assert ledger_bytes(root) == before
+    assert ledger.load(root)["error"] is None
