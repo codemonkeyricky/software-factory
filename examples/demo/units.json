@@ -1,0 +1,16 @@
+[
+  {"type": "goal", "id": "body", "title": "Car body", "priority": 10},
+  {"type": "goal", "id": "trim", "title": "Car trim", "priority": 20},
+  {"type": "unit", "id": "door-left", "goal": "body", "title": "Left door", "brief": "Press, weld and paint the left door of a small car.", "needs": [], "priority": 10, "params": {"seconds": 2}},
+  {"type": "unit", "id": "door-right", "goal": "body", "title": "Right door", "brief": "Press, weld and paint the right door of a small car.", "needs": [], "priority": 10, "params": {"seconds": 4}},
+  {"type": "unit", "id": "hood", "goal": "body", "title": "Hood", "brief": "Press, weld and paint the hood of a small car.", "needs": [], "priority": 10, "params": {"seconds": 3}},
+  {"type": "unit", "id": "roof", "goal": "body", "title": "Roof", "brief": "Press, weld and paint the roof of a small car.", "needs": [], "priority": 10, "params": {"seconds": 5}},
+  {"type": "unit", "id": "trunk", "goal": "body", "title": "Trunk lid", "brief": "Press, weld and paint the trunk lid. This unit always fails, to show a stopped unit.", "needs": [], "priority": 10, "params": {"seconds": 1, "always_fails": true}},
+  {"type": "unit", "id": "hood-latch", "goal": "body", "title": "Hood latch", "brief": "Fit the hood latch once the trunk is done.", "needs": ["unit:trunk"], "priority": 10, "params": {"seconds": 2}},
+  {"type": "unit", "id": "windscreen", "goal": "body", "title": "Windscreen", "brief": "Fit the windscreen. A person must approve it before paint.", "route": ["press", "weld", "approve", "paint", "inspect"], "needs": [], "priority": 10, "params": {"seconds": 3}},
+  {"type": "unit", "id": "seat-left", "goal": "trim", "title": "Left seat", "brief": "Press, weld and paint the left seat of a small car.", "needs": [], "priority": 20, "params": {"seconds": 2}},
+  {"type": "unit", "id": "seat-right", "goal": "trim", "title": "Right seat", "brief": "Press, weld and paint the right seat of a small car.", "needs": [], "priority": 20, "params": {"seconds": 3}},
+  {"type": "unit", "id": "seat-cover", "goal": "trim", "title": "Seat covers", "brief": "Fit the seat covers once the windscreen is done.", "needs": ["unit:windscreen"], "priority": 20, "params": {"seconds": 2}},
+  {"type": "unit", "id": "dashboard", "goal": "trim", "title": "Dashboard", "brief": "Press, weld and paint the dashboard of a small car.", "needs": [], "priority": 20, "params": {"seconds": 4}},
+  {"type": "unit", "id": "mirrors", "goal": "trim", "title": "Mirrors", "brief": "Press, weld and paint the door mirrors of a small car.", "needs": [], "priority": 20, "params": {"seconds": 1}}
+]

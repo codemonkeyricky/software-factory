@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from factory import gitwork, ledger, runner, schedule
@@ -221,7 +222,10 @@ class Conveyor:
         self.beat_at = now
         path = Path(self.root, "run", "conveyor.json")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"pid": os.getpid(), "ts": time.time()}), encoding="utf-8")
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temp.write_text(json.dumps({"pid": os.getpid(), "ts": stamp}), encoding="utf-8")
+        os.replace(temp, path)  # a reader sees the old file or the new one, never half of one
 
     def _shutdown(self):
         """Kill running steps and reviews, record unfinished steps as lost, remove the heartbeat."""

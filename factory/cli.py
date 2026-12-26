@@ -6,10 +6,13 @@ import json
 import os
 import shutil
 import sys
+import tempfile
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-from factory import conveyor, gitwork, ledger, schedule
+from factory import conveyor, gitwork, ledger, schedule, server
 
 STATUS_LINES = 25
 NEXT_LINES = 30
@@ -21,6 +24,8 @@ STATION_KEYS = ("kind", "command", "prompt", "checks", "wip", "timeout_s", "retr
                 "on_fail", "builtin", "must_change")
 STATION_KINDS = ("script", "agent", "human")
 DEFAULT_PORT = 8990
+DEFAULT_RETRIES = 1
+DEMO_DIR = Path(__file__).resolve().parent.parent / "examples" / "demo"
 STUB_CONFIG = {
     "port": DEFAULT_PORT, "stations": {}, "default_route": [],
     "budget": {"run_usd": 1, "day_usd": 10},
@@ -153,6 +158,16 @@ def _git_problems(git):
     if git["integration"] == git["base"]:
         return ["git integration branch must differ from base"]
     return []
+
+
+def _warnings(config):
+    """Settings that run but are risky, as lines. Empty when there are none."""
+    out = []
+    for sid, spec in (config.get("stations") or {}).items():
+        if isinstance(spec, dict) and spec.get("on_fail") and spec.get("retries", DEFAULT_RETRIES) == 0:
+            out.append(f"warning: station {sid} has on_fail but retries 0; "
+                       "a failed check stops the unit instead of sending it back")
+    return out
 
 
 def _cap(fixed, sections, limit):
@@ -300,12 +315,52 @@ def cmd_serve(args, root):
 
 
 def cmd_kaizen(args, root):
-    """Hand over to factory.metrics, which arrives in another branch."""
+    """Print the plain-text flow facts from factory.metrics."""
     try:
         module = importlib.import_module("factory.metrics")
     except ImportError:
         raise CliError("kaizen needs factory.metrics, which is not in this checkout") from None
-    return module.kaizen(root)
+    text = module.kaizen(_state(root), _load_config(root), datetime.now(timezone.utc))
+    print(text)
+    return 0
+
+
+def _together(root, port):
+    """Run the line in a thread and serve the dashboard here until Ctrl-C."""
+    line = conveyor.Conveyor(root)
+    worker = threading.Thread(target=line.run, daemon=True)
+    worker.start()
+    try:
+        server.serve(root, port)
+    finally:
+        line.stopping = True
+        worker.join()
+    return 0
+
+
+def cmd_up(args, root):
+    """Check the root, then run the line and the dashboard together."""
+    problems = _problems(root)
+    if problems:
+        for line in problems:
+            print(line)
+        return 1
+    return _together(root, args.port)
+
+
+def demo_folder(parent=None):
+    """A new temporary copy of examples/demo with its units added; returns its path."""
+    target = Path(tempfile.mkdtemp(prefix="factory-demo-", dir=parent)) / "demo"
+    shutil.copytree(DEMO_DIR, target)
+    _append(str(target), _read_events(str(target / "units.json")))
+    return str(target)
+
+
+def cmd_demo(args, root):
+    """Run the demo line in a new temporary folder, with its dashboard."""
+    target = demo_folder()
+    print(f"demo folder {target}", flush=True)
+    return _together(target, args.port)
 
 
 def cmd_status(args, root):
@@ -335,14 +390,16 @@ def cmd_next(args, root):
 
 
 def cmd_check(args, root):
-    """Validate factory.json and the ledger."""
+    """Validate factory.json and the ledger; warnings print before OK."""
     problems = _problems(root)
-    if not problems:
-        print("OK")
-        return 0
-    for line in problems:
+    if problems:
+        for line in problems:
+            print(line)
+        return 1
+    for line in _warnings(_load_config(root)):
         print(line)
-    return 1
+    print("OK")
+    return 0
 
 
 def cmd_add(args, root):
@@ -414,7 +471,8 @@ def cmd_wait(args, root):
 
 
 COMMANDS = {
-    "run": cmd_run, "serve": cmd_serve, "kaizen": cmd_kaizen, "status": cmd_status,
+    "run": cmd_run, "serve": cmd_serve, "up": cmd_up, "demo": cmd_demo,
+    "kaizen": cmd_kaizen, "status": cmd_status,
     "next": cmd_next, "check": cmd_check, "add": cmd_add, "ask": cmd_ask,
     "retry": cmd_retry, "drop": cmd_drop, "close": cmd_close, "pause": cmd_pause,
     "resume": cmd_resume, "wait": cmd_wait,
@@ -439,6 +497,9 @@ def build_parser():
     group.add_argument("--once", action="store_true")
     group.add_argument("--until-idle", dest="until_idle", action="store_true")
     add("serve")
+    for name in ("up", "demo"):
+        cmd = add(name)
+        cmd.add_argument("--port", type=int, default=None, help="dashboard port")
     add("kaizen")
     status = add("status")
     status.add_argument("--json", action="store_true")

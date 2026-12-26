@@ -283,9 +283,17 @@ def _pump(name, stream, log, lock, state, on_line):
 
 
 def _feed(stream, text):
-    """Write text to a child's stdin and close it; a child that exits early is fine."""
+    """Write text to a child's stdin and close it; a child that exits early is fine.
+
+    A failed write leaves buffered bytes behind. Closing the stream here, and
+    ignoring the error it raises again, stops the garbage collector from
+    flushing into the closed pipe later and printing a BrokenPipe warning.
+    """
     try:
         stream.write(text)
+    except (OSError, ValueError):
+        pass
+    try:
         stream.close()
     except (OSError, ValueError):
         pass
