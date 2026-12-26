@@ -176,8 +176,8 @@ a { color: var(--accent); overflow-wrap: anywhere; }
 /* The line */
 .line { display: flex; align-items: stretch; gap: 12px; overflow-x: auto; padding-bottom: 6px; }
 .station {
-  flex: 0 0 200px;
-  min-width: 200px;
+  flex: 0 1 200px;
+  min-width: 150px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -217,8 +217,11 @@ a { color: var(--accent); overflow-wrap: anywhere; }
   border-radius: 4px;
   padding: 8px;
   min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
-.unit-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+.unit-top { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.unit-top .chip { justify-self: start; }
+.unit h3 { min-width: 0; overflow-wrap: break-word; }
 .unit-goal, .unit-attempt, .unit-progress, .unit-time { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
 .queue { display: grid; gap: 6px; align-content: start; }
 .qrow {
@@ -529,7 +532,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
   }
 
   function renderEta(metrics) {
-    var text = metrics.eta_reason || "No estimate yet";
+    var text = metrics.eta_reason ? "Finish: " + metrics.eta_reason : "No estimate yet";
     if (metrics.eta) {
       var when = new Date(metrics.eta);
       var ahead = when - new Date();
@@ -798,7 +801,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       time: el("p", "unit-time")
     };
     node._p.bar.appendChild(el("i"));
-    node._p.top.append(node._p.title, node._p.chip);
+    node._p.top.append(node._p.chip, node._p.title);
     node.append(node._p.top, node._p.goal, node._p.attempt, node._p.bar, node._p.progress, node._p.time);
     return node;
   }
@@ -877,7 +880,8 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     column.classList.toggle("paused", paused);
     setText(column.name, id);
     setText(column.kind, config.kind ? "Kind: " + config.kind : "");
-    setText(column.queue, "Queue " + (stats.queue || 0));
+    setHidden(column.queue, config.kind === "human");
+    setText(column.queue, config.kind === "human" ? "" : "Queue " + (stats.queue || 0));
     setText(column.cycle, stats.cycle_s ? "Usual time " + duration(stats.cycle_s * 1000) : "Usual time not known yet");
     setHidden(column.mark, ctx.metrics.bottleneck !== id);
     setHidden(column.paused, !paused);
@@ -1138,9 +1142,10 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       svg.appendChild(group);
       if (i % 6 === 5) {
         var label = document.createElementNS(ns, "text");
-        label.setAttribute("x", String(10 + i * 20 + 7));
+        var last = i === 23;
+        label.setAttribute("x", String(10 + i * 20 + (last ? 14 : 7)));
         label.setAttribute("y", "140");
-        label.setAttribute("text-anchor", "middle");
+        label.setAttribute("text-anchor", last ? "end" : "middle");
         svg.appendChild(label);
       }
     }
