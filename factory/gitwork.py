@@ -82,8 +82,29 @@ def _head(path) -> str:
     return _git(path, "rev-parse", "HEAD").stdout.strip()
 
 
+def _guard(path) -> None:
+    """Refuse to write unless `path` is its own worktree folder, not a folder inside another repo."""
+    top = _git(path, "rev-parse", "--show-toplevel").stdout.strip()
+    if Path(top).resolve() != Path(path).resolve():
+        raise GitError(f"{path} is not its own git worktree (git sees {top}); refusing to write")
+
+
+def _detach(path) -> None:
+    """Put a worktree on a detached head so that no branch is checked out in it."""
+    _guard(path)
+    if _git(path, "symbolic-ref", "-q", "HEAD", check=False).returncode == 0:
+        _git(path, "checkout", "--force", "--detach")
+
+
+def _branch_sha(root, branch: str) -> str:
+    """The commit sha a local branch points at."""
+    return _git(root, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+
+
 def _rollback(path, sha: str) -> None:
-    """Reset a worktree hard to `sha` and remove new untracked files."""
+    """Make a worktree clean at `sha`: abort a merge in progress, reset hard, remove untracked files."""
+    _guard(path)
+    _git(path, "merge", "--abort", check=False)
     _git(path, "reset", "--hard", sha)
     _git(path, "clean", "-fd")
 
@@ -106,11 +127,12 @@ def _ensure_tree(root, path: Path, branch: str, start: str) -> str:
 
 
 def _ensure_integration(root, base: str, integration: str) -> Path:
-    """Create the integration branch from base if missing, and its worktree."""
+    """Create the integration branch from base if missing, and its worktree, on a detached head."""
     if not _branch_exists(root, integration):
         _git(root, "branch", integration, base)
     path = Path(root) / "run" / "worktrees" / INTEGRATION_DIR
     _ensure_tree(root, path, integration, integration)
+    _detach(path)
     return path
 
 
@@ -125,6 +147,7 @@ def ensure(root, unit: str) -> str:
 def commit_all(root, unit: str, message: str) -> str | None:
     """Commit all work in the unit worktree; return the sha, or None when nothing changed."""
     path = ensure(root, unit)
+    _guard(path)
     _git(path, "add", "-A")
     if _git(path, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return None
@@ -161,6 +184,7 @@ def refresh(root, unit: str) -> str | None:
     path = Path(ensure(root, unit))
     if _is_ancestor(root, integration, branch):
         return None
+    _guard(path)
     result = _git(
         path,
         *NO_HOOKS,
@@ -188,15 +212,26 @@ def _merge_lock(root):
         yield
 
 
+def _move_branch(root, integration: str, new: str, old: str) -> bool:
+    """Compare and swap the integration branch from `old` to `new`; False when it has moved."""
+    result = _git(root, "update-ref", f"refs/heads/{integration}", new, old, check=False)
+    return result.returncode == 0
+
+
 def _merge_into(root, unit: str, checks: list, run_checks, base: str, integration: str) -> dict:
-    """Merge the unit branch into integration and run checks; roll back on any failure."""
+    """Merge the unit into the detached integration worktree, run checks, then move the branch.
+
+    The branch moves only after every check has passed, and only if it still
+    points where this merge started.
+    """
     int_path = _ensure_integration(root, base, integration)
-    _rollback(int_path, _head(int_path))
-    before = _head(int_path)
+    before = _branch_sha(root, integration)
+    _rollback(int_path, before)
     branch = f"unit/{unit}"
     if not _branch_exists(root, branch) or _is_ancestor(root, branch, integration):
         note = "nothing to merge"
     else:
+        _guard(int_path)
         result = _git(
             int_path,
             *NO_HOOKS,
@@ -217,12 +252,17 @@ def _merge_into(root, unit: str, checks: list, run_checks, base: str, integratio
     try:
         results = run_checks(checks, str(int_path))
     except Exception as exc:  # the caller's checks raised: undo the merge
-        _rollback(int_path, before)
+        _rollback(int_path, _branch_sha(root, integration))
         return {"ok": False, "note": f"checks raised: {exc}", "checks": []}
     failed = [r["name"] for r in results if not r["ok"]]
     if failed:
-        _rollback(int_path, before)
+        _rollback(int_path, _branch_sha(root, integration))
         return {"ok": False, "note": "checks failed: " + ", ".join(failed), "checks": results}
+    new = _head(int_path)
+    if new != before and not _move_branch(root, integration, new, before):
+        _rollback(int_path, _branch_sha(root, integration))
+        note = f"{integration} moved during the checks; merge not applied"
+        return {"ok": False, "note": note, "checks": results}
     return {"ok": True, "note": note, "checks": results}
 
 
