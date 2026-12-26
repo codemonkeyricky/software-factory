@@ -29,8 +29,11 @@ def _wip(config, station):
 
 
 def _budget_used(state, config):
-    """Return True when today's spend has reached the day budget."""
-    return state.get("cost_today", 0) >= config["budget"]["day_usd"]
+    """Return True when today's spend has reached the day budget. No budget means no cap."""
+    day_usd = (config.get("budget") or {}).get("day_usd")
+    if day_usd is None:
+        return False
+    return state.get("cost_today", 0) >= day_usd
 
 
 def _closed_reason(state, config, station):

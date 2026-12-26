@@ -221,3 +221,29 @@ def test_thousand_units_under_a_fifth_second():
     elapsed = time.perf_counter() - start
     assert len(picks) == 16
     assert elapsed < 0.2
+
+
+def test_no_budget_means_no_day_cap():
+    config = {"stations": {"agent": {"kind": "agent", "command": ["x"], "wip": 2}}}
+    state = make_state([make_unit("u1", route=["agent"]), make_unit("u2", route=["agent"])],
+                       cost_today=1000)
+    assert sorted(ids(schedule.pick(state, config, 0))) == ["u1", "u2"]
+    assert schedule.blocked_reason(state["units"][0], state, config) == ""
+
+
+def test_no_budget_means_no_day_cap_with_a_full_station():
+    config = {"stations": {"agent": {"kind": "agent", "command": ["x"], "wip": 1}}}
+    state = make_state([make_unit("u1", route=["agent"]), make_unit("u2", route=["agent"])],
+                       cost_today=1000)
+    picked = ids(schedule.pick(state, config, 0))
+    assert len(picked) == 1
+    waiting = next(u for u in state["units"] if u["id"] != picked[0])
+    assert schedule.blocked_reason(waiting, state, config) == "station full."
+
+
+def test_budget_without_day_usd_means_no_day_cap():
+    config = {"stations": {"agent": {"kind": "agent", "command": ["x"], "wip": 1}},
+              "budget": {"run_usd": 1}}
+    state = make_state([make_unit("u1", route=["agent"])], cost_today=1000)
+    assert ids(schedule.pick(state, config, 0)) == ["u1"]
+    assert schedule.blocked_reason(state["units"][0], state, config) == ""

@@ -1,0 +1,234 @@
+"""The command line: who writes events, the rescue limit, init's launcher, batch types and check."""
+
+import io
+import json
+import os
+import subprocess
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from factory import cli, ledger
+
+ACTOR = "FACTORY_ACTOR"
+LIMIT_TEXT = "rescue limit reached: ask the user"
+
+
+def _run_cli(*args):
+    """Run the command line in-process; return (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(list(args))
+    return code, out.getvalue(), err.getvalue()
+
+
+def _write_json(path, data):
+    """Write data as JSON to path, making the folder."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def _config(stations, route, **extra):
+    """A factory.json dict with the given stations and route."""
+    config = {"name": "line", "port": 8990, "stations": stations, "default_route": route,
+              "station_stop_after": 3, "git": None}
+    config.update(extra)
+    return config
+
+
+def _small_root(tmp_path, max_rescues=2):
+    """A root with one goal and one unit u, review max_rescues, written by the cli."""
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"],
+        budget={"run_usd": 1, "day_usd": 10},
+        review={"every_s": 1200, "command": [], "max_rescues": max_rescues}))
+    add = _write_json(tmp_path / "add.json", [
+        {"type": "goal", "id": "g", "title": "Goal", "priority": 0},
+        {"type": "unit", "id": "u", "goal": "g", "title": "Unit"},
+    ])
+    assert _run_cli("--root", str(root), "add", add)[0] == 0
+    return str(root)
+
+
+def _events(root):
+    """Every ledger line as a dict, oldest first."""
+    text = Path(root, "ledger", "ledger.jsonl").read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def _unit(root, unit_id="u"):
+    """The ledger view of one unit."""
+    return next(u for u in ledger.load(root)["units"] if u["id"] == unit_id)
+
+
+def test_actor_comes_from_factory_actor(tmp_path, monkeypatch):
+    monkeypatch.delenv(ACTOR, raising=False)
+    root = _small_root(tmp_path)
+    assert _events(root)[-1]["by"] == "cli"
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    assert _run_cli("--root", root, "pause", "build", "--reason", "x")[0] == 0
+    assert _events(root)[-1]["by"] == "orchestrator"
+
+
+def test_unknown_actor_is_an_error_and_writes_nothing(tmp_path, monkeypatch):
+    root = _small_root(tmp_path)
+    before = len(_events(root))
+    monkeypatch.setenv(ACTOR, "robot")
+    code, _, err = _run_cli("--root", root, "retry", "u", "--note", "x")
+    assert code == 1 and "FACTORY_ACTOR must be orchestrator or unset" in err
+    assert len(_events(root)) == before
+
+
+def test_orchestrator_retries_stop_at_the_rescue_limit(tmp_path, monkeypatch):
+    monkeypatch.delenv(ACTOR, raising=False)
+    root = _small_root(tmp_path)
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    assert _run_cli("--root", root, "retry", "u", "--note", "fix one")[0] == 0
+    assert _run_cli("--root", root, "retry", "u", "--note", "fix two")[0] == 0
+    assert _unit(root)["rescues"] == 2
+    code, _, err = _run_cli("--root", root, "retry", "u", "--note", "fix three")
+    assert code == 1 and LIMIT_TEXT in err
+    assert _unit(root)["rescues"] == 2 and _unit(root)["goto_note"] == "fix two"
+    assert [e["by"] for e in _events(root) if e["type"] == "unit_retry"] == \
+        ["orchestrator", "orchestrator"]
+    monkeypatch.delenv(ACTOR)
+    assert _run_cli("--root", root, "retry", "u", "--note", "person fix")[0] == 0
+    assert _unit(root)["rescues"] == 0 and _events(root)[-1]["by"] == "cli"
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    assert _run_cli("--root", root, "retry", "u", "--note", "fix four")[0] == 0
+    assert _unit(root)["rescues"] == 1
+
+
+def test_rescue_limit_follows_review_max_rescues(tmp_path, monkeypatch):
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    root = _small_root(tmp_path, max_rescues=1)
+    assert _run_cli("--root", root, "retry", "u", "--note", "one")[0] == 0
+    code, _, err = _run_cli("--root", root, "retry", "u", "--note", "two")
+    assert code == 1 and LIMIT_TEXT in err
+
+
+def test_init_refuses_an_existing_launcher_before_writing(tmp_path):
+    project = tmp_path / "proj"
+    Path(project, "bin").mkdir(parents=True)
+    Path(project, "bin", "factory").write_text("mine\n", encoding="utf-8")
+    code, _, err = _run_cli("init", str(project))
+    assert code == 1 and "not overwriting" in err
+    assert not Path(project, "factory.json").exists()
+    assert Path(project, "bin", "factory").read_text(encoding="utf-8") == "mine\n"
+
+
+def _launcher_env(**extra):
+    """The environment for the launcher: no root or home from the caller, plus extra."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("FACTORY_ROOT", "FACTORY_HOME", ACTOR)}
+    env.update(extra)
+    return env
+
+
+def test_init_launcher_runs_status_from_the_project(tmp_path):
+    project = tmp_path / "proj"
+    assert _run_cli("init", str(project))[0] == 0
+    launcher = Path(project, "bin", "factory")
+    assert os.access(launcher, os.X_OK)
+    env = _launcher_env(FACTORY_ACTOR="orchestrator")
+    proc = subprocess.run([str(launcher), "status"], cwd=str(project), env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.startswith("units: 0 left of 0")
+    proc = subprocess.run([str(launcher), "status"], cwd=str(tmp_path), env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_launcher_prints_one_line_when_the_install_is_gone(tmp_path):
+    project = tmp_path / "proj"
+    assert _run_cli("init", str(project))[0] == 0
+    gone = tmp_path / "gone"
+    proc = subprocess.run([str(Path(project, "bin", "factory")), "status"], cwd=str(project),
+                          env=_launcher_env(FACTORY_HOME=str(gone)),
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 1
+    lines = proc.stderr.strip().splitlines()
+    assert len(lines) == 1 and str(gone) in lines[0] and "FACTORY_HOME" in lines[0]
+
+
+def test_check_reports_missing_launcher_when_review_is_configured(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"],
+        review={"every_s": 1200, "command": []}))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1 and "no bin/factory" in out
+
+
+def test_check_passes_without_budget_or_review(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"]))
+    assert _run_cli("--root", str(root), "check")[:2] == (0, "OK\n")
+
+
+def test_check_validates_budget_and_review_types(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"],
+        budget={"run_usd": "1", "day_usd": 10},
+        review={"every_s": 1200, "command": "claude", "max_rescues": "2"}))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1
+    assert "budget.run_usd must be a number" in out
+    assert "review.command must be a list of strings" in out
+    assert "review.max_rescues must be a whole number" in out
+    assert "budget.day_usd" not in out
+
+
+def test_init_root_checks_ok_and_kaizen_runs(tmp_path):
+    root = tmp_path / "line"
+    assert _run_cli("init", str(root))[0] == 0
+    assert _run_cli("--root", str(root), "check")[:2] == (0, "OK\n")
+    assert _run_cli("--root", str(root), "kaizen")[0] == 0
+
+
+def _human_root(tmp_path):
+    """A root whose only station is a human approval, with one unit waiting for it."""
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config({"approve": {"kind": "human"}}, ["approve"]))
+    ledger.append(str(root), [
+        {"type": "goal", "id": "g", "title": "Goal", "priority": 0},
+        {"type": "unit", "id": "u", "goal": "g", "title": "Unit"},
+        {"type": "ask", "id": "u-approve", "title": "Ship?", "question": "Ship it?",
+         "kind": "approve", "options": [], "recommend": "yes", "files": [], "unit": "u"},
+    ], by="cli")
+    ledger.append(str(root), [{"type": "answer", "ask": "u-approve", "rev": 1,
+                               "answer": "yes", "note": ""}], by="user")
+    return str(root)
+
+
+def test_add_refuses_a_batch_that_passes_a_human_station(tmp_path):
+    root = _human_root(tmp_path)
+    before = ledger.load(root)["seq"]
+    batch = _write_json(tmp_path / "batch.json", [
+        {"type": "ask_close", "ask": "u-approve", "outcome": "yes"},
+        {"type": "step_start", "unit": "u", "step": 0, "station": "approve", "run": "r1",
+         "attempt": 1, "pid": None, "pid_start": None},
+        {"type": "step_end", "run": "r1", "result": "pass", "checks": [], "cost_usd": 0.0,
+         "note": "", "goto": 1},
+    ])
+    code, _, err = _run_cli("--root", root, "add", batch)
+    assert code == 1 and "add takes goal or unit events" in err
+    state = ledger.load(root)
+    assert state["seq"] == before
+    assert state["runs"] == [] and _unit(root)["step"] == 0
+
+
+def test_ask_refuses_a_batch_with_a_goal(tmp_path):
+    root = _human_root(tmp_path)
+    before = ledger.load(root)["seq"]
+    batch = _write_json(tmp_path / "asks.json", [
+        {"id": "q2", "title": "Q2", "question": "Ready?", "kind": "approve"},
+        {"type": "goal", "id": "g2", "title": "Two", "priority": 1},
+    ])
+    code, _, err = _run_cli("--root", root, "ask", batch)
+    assert code == 1 and "ask takes ask events" in err
+    assert ledger.load(root)["seq"] == before
