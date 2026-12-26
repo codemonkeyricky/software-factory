@@ -192,6 +192,7 @@ def test_page_is_served_with_csp_and_no_store(running, tmp_path, monkeypatch):
     status, headers, body = send(running.server_port, "GET", "/")
     assert status == 200 and body == b"<html></html>"
     assert headers["Content-Security-Policy"].startswith("default-src 'self'")
+    assert "img-src 'self' data:" in headers["Content-Security-Policy"]
     assert headers["Cache-Control"] == "no-store"
 
 

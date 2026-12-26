@@ -25,7 +25,8 @@ METRICS_EVERY_S = 1.0
 CONVEYOR_FRESH_S = 15.0
 LOCAL_NAMES = ("127.0.0.1", "localhost")
 WEB_PAGE = Path(__file__).resolve().parent.parent / "web" / "index.html"
-PAGE_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+PAGE_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'")
 CONTENT_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",

@@ -12,6 +12,7 @@ TOP_FAILURES = 5
 DAY = timedelta(hours=24)
 WEEK = timedelta(days=7)
 EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
+UNIT_PREFIX = "unit:"
 
 
 def _when(text):
@@ -143,7 +144,9 @@ def _waiting(left):
     while changed:
         changed = False
         for unit in left:
-            needs = [w for w in unit.get("waiting_on", []) if w in ids]
+            # The ledger names a unit it waits for as "unit:<id>" (asks as "ask:<id>").
+            needs = [w[len(UNIT_PREFIX):] for w in unit.get("waiting_on", [])
+                     if w.startswith(UNIT_PREFIX) and w[len(UNIT_PREFIX):] in ids]
             if (
                 unit.get("state") == "blocked"
                 and needs
@@ -153,6 +156,18 @@ def _waiting(left):
                 wait.add(unit["id"])
                 changed = True
     return wait
+
+
+def _bottleneck(left, config, cycles):
+    """The worst machine station, or None when no unit is queued or working at a machine."""
+    machines = {s for s in _station_ids(config) if not _is_human(config, s)}
+    active = any(
+        u.get("state") in ("ready", "working") and _here(u) in machines for u in left
+    )
+    if not active:
+        return None
+    station, _ = _worst(_scores(left, config, cycles))
+    return station
 
 
 def _passed_since(runs, since):
@@ -241,7 +256,7 @@ def compute(state, config, now):
     stations = {
         s: _station_view(s, units, config, cycles, firsts) for s in _station_ids(config)
     }
-    bottleneck, _ = _worst(_scores(left, config, cycles))
+    bottleneck = _bottleneck(left, config, cycles)
     eta, reason = _eta(left, done, config, cycles, runs, now)
     return {
         "left": len(left),

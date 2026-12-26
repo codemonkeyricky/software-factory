@@ -5,7 +5,9 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
-from factory import metrics
+import json
+
+from factory import ledger, metrics
 
 NOW = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
 CONFIG = {
@@ -190,7 +192,7 @@ def test_eta_all_done():
 def test_eta_waiting_for_you_when_every_left_unit_waits():
     units = done_units() + [
         unit("n1", state="needs_human", route=("a", "h"), step=1),
-        unit("b1", state="blocked", waiting_on=("n1",)),
+        unit("b1", state="blocked", waiting_on=("unit:n1",)),
     ]
     state = {"units": units, "runs": base_state()["runs"]}
     result = metrics.compute(state, CONFIG, NOW)
@@ -208,7 +210,7 @@ def test_eta_leaves_out_units_that_wait_for_you():
     units = done_units() + [
         unit("p1"),
         unit("n1", state="needs_human", route=("a", "h"), step=1),
-        unit("b1", state="blocked", waiting_on=("n1",)),
+        unit("b1", state="blocked", waiting_on=("unit:n1",)),
     ]
     result = metrics.compute({"units": units, "runs": base_state()["runs"]}, CONFIG, NOW)
     # only p1 goes on: a = 1 * 10 / 1 = 10 s, b = 1 * 20 / 2 = 10 s; route a + b = 30 s
@@ -305,3 +307,65 @@ def test_thousand_units_and_five_thousand_runs_under_half_second():
     metrics.compute(state, CONFIG, NOW)
     metrics.kaizen(state, CONFIG, NOW)
     assert time.perf_counter() - start < 0.5
+
+
+def start(run_id, uid, step, station, pid=1, attempt=1):
+    return {"type": "step_start", "unit": uid, "step": step, "station": station,
+            "run": run_id, "attempt": attempt, "pid": pid, "pid_start": 77}
+
+
+def end(run_id, result, goto, note=""):
+    return {"type": "step_end", "run": run_id, "result": result, "checks": [],
+            "cost_usd": 0.0, "note": note, "goto": goto}
+
+
+def test_bottleneck_none_when_nothing_queued_or_working_at_a_machine_or_working_at_a_machine():
+    # n1 waits at the human station "h"; b1 is blocked and has machine steps still ahead.
+    units = done_units() + [
+        unit("n1", state="needs_human", route=("a", "h"), step=1),
+        unit("b1", state="blocked", waiting_on=("unit:n1",)),
+    ]
+    result = metrics.compute({"units": units, "runs": base_state()["runs"]}, CONFIG, NOW)
+    assert result["bottleneck"] is None
+    assert result["stations"]["a"]["queue"] == 0 and result["stations"]["a"]["busy"] == 0
+
+
+def test_eta_waiting_for_you_on_settled_demo_from_real_ledger(tmp_path):
+    config = {
+        "default_route": ["build", "ship"],
+        "stations": {"build": {"kind": "script", "wip": 2}, "ship": {"kind": "human", "wip": 1}},
+    }
+    (tmp_path / "factory.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def add(events):
+        ledger.append(tmp_path, events, "conveyor")
+
+    def one_step(uid, route, needs=None):
+        event = {"type": "unit", "id": uid, "goal": "g1", "title": "Unit " + uid, "route": route}
+        if needs is not None:
+            event["needs"] = needs
+        return event
+
+    add([{"type": "goal", "id": "g1", "title": "Goal", "priority": 1}])
+    for i in range(8):
+        uid = f"d{i}"
+        add([one_step(uid, ["build"]), start(f"r-{uid}", uid, 0, "build", pid=10 + i),
+             end(f"r-{uid}", "pass", 1)])
+    # S stops after two failed attempts at build.
+    add([one_step("S", ["build"]), start("r-S1", "S", 0, "build", pid=40),
+         end("r-S1", "fail", 0, note="boom"), start("r-S2", "S", 0, "build", pid=41, attempt=2),
+         end("r-S2", "fail", None, note="boom")])
+    add([one_step("B1", ["build"], needs=["unit:S"])])
+    add([one_step("H", ["build", "ship"]), start("r-H", "H", 0, "build", pid=50),
+         end("r-H", "pass", 1)])
+    add([one_step("B2", ["build"], needs=["unit:H"])])
+
+    state = ledger.load(tmp_path)
+    states = {u["id"]: u["state"] for u in state["units"]}
+    assert states["S"] == "stopped" and states["H"] == "needs_human"
+    assert states["B1"] == "blocked" and states["B2"] == "blocked"
+    assert next(u for u in state["units"] if u["id"] == "B1")["waiting_on"] == ["unit:S"]
+    result = metrics.compute(state, config, datetime.now(timezone.utc))
+    assert result["left"] == 4 and result["done"] == 8
+    assert result["eta"] is None
+    assert result["eta_reason"] == "waiting for you"

@@ -66,7 +66,7 @@ h3 { font-size: 1rem; font-weight: 700; overflow-wrap: anywhere; }
 .muted { color: var(--muted); }
 .small { font-size: .9rem; }
 main, .top { max-width: 1240px; margin: 0 auto; padding: 0 16px; }
-main { display: grid; gap: 16px; padding-bottom: 32px; }
+main { display: grid; gap: 16px; padding-top: 16px; padding-bottom: 32px; }
 .top { padding-top: 16px; display: grid; gap: 8px; }
 .top-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
 .line-state { color: var(--muted); }
@@ -207,6 +207,7 @@ a { color: var(--accent); overflow-wrap: anywhere; }
 }
 .slots { display: grid; gap: 8px; }
 .slot { min-height: 74px; border-radius: 4px; }
+.slot-free-more { color: var(--muted); font-size: .9rem; }
 .slot.free { border: 1px dashed var(--muted); }
 .unit {
   display: grid;
@@ -234,6 +235,7 @@ a { color: var(--accent); overflow-wrap: anywhere; }
 .stop-list { display: grid; gap: 12px; }
 .stop { display: grid; gap: 6px; border: 1px solid var(--stopped); border-radius: 4px; padding: 10px; }
 .stop-next { font-weight: 700; }
+.stop-cmds { display: grid; gap: 4px; font-family: monospace; font-size: .85rem; overflow-wrap: anywhere; }
 pre {
   margin: 0;
   white-space: pre-wrap;
@@ -375,6 +377,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
 
   var POLL_MS = 2000;
   var TABLE_STEP = 200;
+  var FREE_SLOTS = 4;
   var STATE_ORDER = ["working", "needs_human", "stopped", "ready", "blocked", "done", "dropped"];
   var STATE_WORDS = {
     working: "working",
@@ -855,9 +858,10 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     column.paused = el("p", "small");
     column.head.append(column.name, column.mark, column.kind, column.busy, column.queue, column.cycle, column.paused);
     column.slots = el("div", "slots");
+    column.free = el("p", "slot-free-more");
     column.rows = el("div", "queue");
     column.more = el("p", "queue-more");
-    column.append(column.head, column.slots, column.rows, column.more);
+    column.append(column.head, column.slots, column.free, column.rows, column.more);
     return column;
   }
 
@@ -873,7 +877,6 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     column.classList.toggle("paused", paused);
     setText(column.name, id);
     setText(column.kind, config.kind ? "Kind: " + config.kind : "");
-    setText(column.busy, "Busy " + (stats.busy || 0) + " of " + (stats.wip || 0));
     setText(column.queue, "Queue " + (stats.queue || 0));
     setText(column.cycle, stats.cycle_s ? "Usual time " + duration(stats.cycle_s * 1000) : "Usual time not known yet");
     setHidden(column.mark, ctx.metrics.bottleneck !== id);
@@ -884,8 +887,15 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       return unit.state === "working" || unit.state === "needs_human";
     });
     var queued = here.filter(function (unit) { return unit.state === "ready"; });
+    var human = config.kind === "human";
+    var wip = stats.wip || 0;
+    var free = human ? 0 : Math.max(0, wip - working.length);
+    setText(column.busy, human ? "Waiting: " + working.length : "Busy " + (stats.busy || 0) + " of " + wip);
+    setHidden(column.free, free <= FREE_SLOTS);
+    setText(column.free, free > FREE_SLOTS ? "+" + (free - FREE_SLOTS) + " free" : "");
+    var drawn = working.length + Math.min(free, FREE_SLOTS);
     var slotIndexes = [];
-    for (var i = 0; i < (stats.wip || 0); i += 1) { slotIndexes.push(i); }
+    for (var i = 0; i < drawn; i += 1) { slotIndexes.push(i); }
     sync(column.slots, slotIndexes, function (index) { return index; }, function () {
       return el("div", "slot free");
     }, function (slot, index) {
@@ -960,12 +970,17 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       reason: el("p"),
       checks: el("p", "small"),
       next: el("p", "stop-next"),
+      cmds: el("div", "stop-cmds"),
+      retry: el("p"),
+      drop: el("p"),
       details: el("details"),
       summary: el("summary", "", "Last output"),
       tail: el("pre")
     };
     node._p.details.append(node._p.summary, node._p.tail);
-    node.append(node._p.title, node._p.station, node._p.reason, node._p.checks, node._p.next, node._p.details);
+    node._p.cmds.append(node._p.retry, node._p.drop);
+    node.append(node._p.title, node._p.station, node._p.reason, node._p.checks, node._p.next,
+      node._p.cmds, node._p.details);
     return node;
   }
 
@@ -977,8 +992,12 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     setText(p.title, unit.title);
     setText(p.station, "Station: " + (fail.station || stationOf(unit) || "unknown"));
     setText(p.reason, "Reason: " + (unit.stopped_reason || fail.note || "no reason given"));
-    setText(p.checks, "Failed checks: " + (checks.length ? checks.map(function (c) { return c.name; }).join(", ") : "none"));
+    setHidden(p.checks, checks.length === 0);
+    setText(p.checks, "Failed checks: " + checks.map(function (c) { return c.name; }).join(", "));
     setText(p.next, rescued ? "Needs a decision" : "The orchestrator looks at this next");
+    setHidden(p.cmds, !rescued);
+    setText(p.retry, "bin/factory retry " + unit.id + " --note \"what to change\"");
+    setText(p.drop, "bin/factory drop " + unit.id + " --note \"why\"");
     var tails = checks.filter(function (c) { return c.tail; }).map(function (c) {
       return c.name + ":\n" + c.tail;
     });

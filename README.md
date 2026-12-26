@@ -10,7 +10,7 @@ Standard library only, Python 3.12 or later. The agents use the `claude` program
 bin/factory demo
 ```
 
-This copies `examples/demo` to a new temporary folder, adds 12 units of pretend car work, runs the line and the dashboard together, and prints the address. Press Ctrl-C to stop. The demo uses no tokens: its stations run `examples/demo/step.py`, which sleeps and prints progress. One unit always fails and stops. One unit waits for your approval on the dashboard.
+This copies `examples/demo` to a new temporary folder, adds 12 units of pretend car work, runs the line and the dashboard together, and prints the address. Press Ctrl-C to stop. The dashboard port is 8990 unless `factory.json` sets `"port"`; `bin/factory demo --port N` picks another one. The demo uses no tokens: its stations run `examples/demo/step.py`, which sleeps and prints progress. One unit always fails and stops. One unit waits for your approval on the dashboard.
 
 ## Start a real project
 
@@ -23,6 +23,10 @@ bin/factory --root ~/work/my-line check
 ```
 
 `--root` may be left out when you are inside the folder that holds `factory.json`. `up` refuses to start when `check` finds a problem.
+
+Port 8990 may be taken. Either start with `bin/factory --root ~/work/my-line up --port N`, or set `"port"` in `factory.json` once. The address is printed when the dashboard starts.
+
+Keep the factory root out of `~/.claude`. Agents may not edit files there, so every unit that needs an edit fails.
 
 ## How work flows
 
@@ -73,7 +77,7 @@ A question is an ask in the ledger. The conveyor opens one when a unit reaches a
 ## Costs and limits
 
 - Agents start with `--setting-sources project`, so your own global rules and hooks do not apply to them. They also use `--strict-mcp-config` and a fixed `--allowedTools` list.
-- Each agent call has `--max-budget-usd 1`. `day_usd` (10 in the template) stops agent stations for the rest of the UTC day once the day's cost reaches it. `run_usd` is stored and shown, but the conveyor does not enforce it.
+- Each agent call has `--max-budget-usd 1` in its station's `command`. That flag enforces the per-run budget, `budget.run_usd`: the conveyor never reads `run_usd`, it only shows it. `day_usd` (10 in the template) stops agent stations for the rest of the UTC day once the day's cost reaches it.
 - `timeout_s` (1800 by default) ends a step. `retries` (1 by default) says how often a station may fail before the unit stops.
 - The factory merges only into `factory/integration`. It refuses `main`, `master` and the base branch, and it never pushes.
 
