@@ -29,6 +29,7 @@ REVIEW_GAP_S = 60
 STOP_JOIN_S = 10
 SUMMARY_CHARS = 200
 DEFAULT_EVERY_S = 1200
+STEP_TIMEOUT_S = 1800  # a station's timeout_s when it has none; merge checks use it too
 
 
 def load_config(root):
@@ -46,6 +47,11 @@ def load_config(root):
 def _say(text):
     """Print one short line for the operator."""
     print(text, flush=True)
+
+
+def _epoch(stamp):
+    """Seconds since the epoch of a ledger time such as 2026-12-26T10:00:00Z."""
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
 def _new_run():
@@ -134,6 +140,9 @@ class Conveyor:
         self.last_review_at = None
         self.last_review_seq = 0
         self.started_at = time.time()
+        self.generation = {}  # station -> how many times the operator resumed it
+        self.paused_seen = set()
+        self.warned = set()  # operator messages already printed once
 
     # Loop
 
@@ -207,12 +216,22 @@ class Conveyor:
 
     def _sleep(self):
         """Wait up to SLEEP_S, waking early when the ledger or a finished step moves."""
-        seq = ledger.load(self.root)["seq"]
-        end = time.monotonic() + SLEEP_S
-        while not self.stopping and self.results.empty():
-            left = end - time.monotonic()
-            if left <= 0 or ledger.wait(self.root, seq, None, min(POLL_S, left)):
-                return
+        try:
+            seq = ledger.load(self.root)["seq"]
+            end = time.monotonic() + SLEEP_S
+            while not self.stopping and self.results.empty():
+                left = end - time.monotonic()
+                if left <= 0 or ledger.wait(self.root, seq, None, min(POLL_S, left)):
+                    return
+        except OSError as exc:
+            self._warn_once(f"cannot watch the ledger, polling instead: {exc}")
+            time.sleep(SLEEP_S)
+
+    def _warn_once(self, text):
+        """Print a problem the first time it happens; the loop goes on either way."""
+        if text not in self.warned:
+            self.warned.add(text)
+            _say(text)
 
     def _beat(self):
         """Write run/conveyor.json every HEARTBEAT_S seconds."""
@@ -221,11 +240,14 @@ class Conveyor:
             return
         self.beat_at = now
         path = Path(self.root, "run", "conveyor.json")
-        path.parent.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temp.write_text(json.dumps({"pid": os.getpid(), "ts": stamp}), encoding="utf-8")
-        os.replace(temp, path)  # a reader sees the old file or the new one, never half of one
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(json.dumps({"pid": os.getpid(), "ts": stamp}), encoding="utf-8")
+            os.replace(temp, path)  # a reader sees the old file or the new one, never half of one
+        except OSError as exc:
+            self._warn_once(f"cannot write the heartbeat: {exc}")
 
     def _shutdown(self):
         """Kill running steps and reviews, record unfinished steps as lost, remove the heartbeat."""
@@ -349,19 +371,49 @@ class Conveyor:
         cfg = self.stations.get(job["station"], {})
         if end["result"] == "pass" and job["commit"]:
             end = self._commit(job, end)
+        end = runner.fit_end(dict(end, cost_usd=float(end["cost_usd"])))
         record = {"type": "step_end", "run": job["run"], "result": end["result"],
-                  "checks": end["checks"], "cost_usd": float(end["cost_usd"]),
+                  "checks": end["checks"], "cost_usd": end["cost_usd"],
                   "note": end["note"], "goto": _goto(job, cfg, end["result"])}
         events = [] if job["started"] else [_step_start_event(job, os.getpid(), None)]
-        self._append(events + [record])
+        try:
+            self._append(events + [record])
+        except ledger.BrokenLedger:
+            raise
+        except ledger.LedgerError as exc:
+            return self._refused_end(job, cfg, exc)
+        self._finish(job, end)
+        return True
+
+    def _refused_end(self, job, cfg, exc):
+        """The ledger refused a step end that is not a broken file: say so, then end the step as failed."""
+        _say(f"{job['unit']} at {job['station']}: ledger refused the step end: {exc}")
+        if not job["started"]:
+            self.jobs.pop(job["run"], None)  # no run was recorded, so nothing holds the slot
+            return True
+        note = f"ledger refused the step end: {exc}"
+        end = runner.fit_end({"result": "fail", "checks": [], "cost_usd": 0.0, "note": note})
+        record = {"type": "step_end", "run": job["run"], "result": "fail", "checks": [],
+                  "cost_usd": 0.0, "note": end["note"], "goto": _goto(job, cfg, "fail")}
+        try:
+            self._append([record])
+        except ledger.BrokenLedger:
+            raise
+        except ledger.LedgerError as again:
+            _say(f"{job['unit']} at {job['station']}: cannot end the step yet: {again}")
+            return False
+        self._finish(job, end)
+        return True
+
+    def _finish(self, job, end):
+        """Free the job's slot and count a failure toward the line stop, unless its station was resumed since it started."""
         self.jobs.pop(job["run"], None)
         if end["result"] == "pass":
             self.streak.pop(job["station"], None)
-        elif end["result"] == "fail":
+        elif end["result"] == "fail" and job["gen"] == self.generation.get(job["station"], 0):
             self.streak.setdefault(job["station"], set()).add(job["unit"])
         _say(f"end {job['unit']} at {job['station']}: {end['result']}"
              + (f" ({end['note']})" if end["note"] else ""))
-        return True
 
     def _commit(self, job, end):
         """Commit the agent's work and check must_change; a git error or no change fails the step."""
@@ -369,21 +421,24 @@ class Conveyor:
         cfg = self.stations.get(job["station"], {})
         try:
             dirty = gitwork.changed(self.root, unit)
-            if cfg.get("must_change") and not (dirty or self._ahead(unit)):
+            if cfg.get("must_change") and not (dirty or self._has_work(unit)):
                 return dict(end, result="fail", note="no change against the integration branch")
             gitwork.commit_all(self.root, unit, f"{unit}: {job['title']}")
         except (gitwork.GitError, ValueError) as exc:
             return dict(end, result="fail", note=str(exc))
         return end
 
-    def _ahead(self, unit):
-        """True when the unit branch has commits that the integration branch lacks."""
+    def _has_work(self, unit):
+        """True when the unit branch differs in content from the integration branch since their merge base.
+
+        A merge of the integration branch adds a commit but no content, so it does not count.
+        """
         integration = self.git["integration"]
         result = subprocess.run(
-            ["git", "-C", self.root, "rev-list", "--count",
-             f"refs/heads/{integration}..refs/heads/unit/{unit}"],
+            ["git", "-C", self.root, "diff", "--quiet",
+             f"refs/heads/{integration}...refs/heads/unit/{unit}"],
             capture_output=True, text=True)
-        return result.returncode == 0 and result.stdout.strip() not in ("", "0")
+        return result.returncode == 1
 
     def _write_review(self, data):
         """Write the review event and remember where the ledger stood after it."""
@@ -399,6 +454,11 @@ class Conveyor:
 
     def _line_stop(self, state):
         """Pause a station after station_stop_after different units failed in a row there."""
+        paused = {sid for sid, spec in state["stations"].items() if (spec or {}).get("paused")}
+        for station in self.paused_seen - paused:  # resumed: steps started before now stop counting
+            self.generation[station] = self.generation.get(station, 0) + 1
+            self.streak.pop(station, None)
+        self.paused_seen = paused
         for station, units in list(self.streak.items()):
             if len(units) < self.stop_after:
                 continue
@@ -467,7 +527,7 @@ class Conveyor:
         job = {"run": _new_run(), "unit": unit["id"], "title": unit.get("title") or "",
                "route": list(unit["route"]), "step": step, "station": station,
                "attempt": unit["attempt"], "started": False, "proc": None, "commit": False,
-               "thread": None}
+               "thread": None, "gen": self.generation.get(station, 0)}
         self.jobs[job["run"]] = job
         try:
             if cfg.get("builtin") == "merge":
@@ -520,9 +580,14 @@ class Conveyor:
     def _work_merge(self, job, cfg):
         """Worker: merge the unit into the integration branch and run the checks there."""
         log = os.path.join(self.root, "run", "logs", f"{job['run']}.log")
+        deadline = time.monotonic() + cfg.get("timeout_s", STEP_TIMEOUT_S)
+
+        def started(pid, pid_start):
+            self._on_start(job, pid, pid_start)
 
         def checks(items, cwd):
-            return runner.run_checks(items, cwd, self.root, job["unit"], log)
+            return runner.run_checks(items, cwd, self.root, job["unit"], log,
+                                     deadline=deadline, on_start=started)
 
         try:
             result = gitwork.merge(self.root, job["unit"], cfg.get("checks") or [], checks)
@@ -533,19 +598,21 @@ class Conveyor:
         self.results.put({"job": job, "end": end})
 
     def _on_start(self, job, pid, pid_start):
-        """Record a step's process; if the record is refused, the process is killed.
+        """Record a step's first process, and keep the newest process (a check or the command) for shutdown.
 
-        pid_start is the /proc text of the process; the ledger keeps it as an integer.
+        A refused record kills the process. pid_start is the /proc text of the process;
+        the ledger keeps it as an integer.
         """
-        try:
-            stored = None if pid_start is None else int(pid_start)
-            self._append([_step_start_event(job, pid, stored)])
-        except (ledger.LedgerError, OSError) as exc:
-            _say(f"{job['unit']}: cannot record start: {exc}")
-            runner.kill_group(pid, pid_start)
-            return
+        if not job["started"]:
+            try:
+                stored = None if pid_start is None else int(pid_start)
+                self._append([_step_start_event(job, pid, stored)])
+            except (ledger.LedgerError, OSError) as exc:
+                _say(f"{job['unit']}: cannot record start: {exc}")
+                runner.kill_group(pid, pid_start)
+                return
+            job["started"] = True
         job["proc"] = (pid, pid_start)
-        job["started"] = True
 
     def _progress(self, job, done, total, note):
         """Record a progress report of a running step; a refused one is ignored."""
@@ -564,6 +631,7 @@ class Conveyor:
             return False
         if self.last_review_seq == 0 and state["reviews"]:
             self.last_review_seq = state["reviews"][-1]["seq"]  # the ledger remembers it
+            self.last_review_at = _epoch(state["reviews"][-1]["ts"])
             return False
         day_usd = (self.config.get("budget") or {}).get("day_usd")
         if day_usd is not None and state["cost_today"] >= day_usd:
@@ -573,8 +641,8 @@ class Conveyor:
         now = time.time()
         if self.last_review_at is not None and now - self.last_review_at < REVIEW_GAP_S:
             return False
-        stopped = {u["id"] for u in state["units"] if u["state"] == "stopped"}
-        texts = {a["id"] for a in state["asks"]
+        stopped = {(u["id"], u["stopped_seq"]) for u in state["units"] if u["state"] == "stopped"}
+        texts = {(a["id"], a["rev"]) for a in state["asks"]
                  if a["kind"] == "text" and a["state"] in ("answered", "closed")}
         left = [u for u in state["units"] if u["state"] not in ("done", "dropped")]
         active = any(u["state"] in ("ready", "working") for u in state["units"])

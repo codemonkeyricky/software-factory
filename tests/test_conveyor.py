@@ -490,3 +490,161 @@ def test_root_is_found_from_a_subfolder(tmp_path, monkeypatch):
     assert cli.resolve_root(None, cwd=str(sub)) == str(Path(root).resolve())
     monkeypatch.setenv("FACTORY_ROOT", "/tmp/elsewhere")
     assert cli.resolve_root(None, cwd=str(sub)) == "/tmp/elsewhere"
+
+
+def test_must_change_counts_content_that_refresh_merged_in(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {"write": {"kind": "agent", "command": py(PASS), "prompt": "agents/write.md",
+                          "must_change": True}}
+    root = make_root(tmp_path, stations, ["write"], git={"base": "main", "integration": "integration"})
+    add_unit(root, "a")
+    gitwork.ensure(root, "a")
+    tree = git(root_path, "rev-parse", "main^{tree}")
+    other = git(root_path, "-c", "user.name=test", "-c", "user.email=test@example.com",
+                "commit-tree", tree, "-p", "main", "-m", "integration moved")
+    git(root_path, "update-ref", "refs/heads/integration", other)
+    assert gitwork.refresh(root, "a") is not None  # a merge commit with no new content
+    job = {"station": "write", "unit": "a", "title": "t", "run": "r1", "commit": True,
+           "started": True, "gen": 0}
+    end = conveyor.Conveyor(root)._commit(job, {"result": "pass", "checks": [], "cost_usd": 0.0, "note": ""})
+    assert end["result"] == "fail"
+    assert "no change" in end["note"]
+
+
+def test_heartbeat_error_is_printed_once_and_the_loop_goes_on(tmp_path, capsys):
+    root = make_root(tmp_path, {"write": {"kind": "script", "command": py(PASS)}}, ["write"])
+    Path(root, "run", "conveyor.json").mkdir(parents=True)  # a directory cannot be replaced
+    line = conveyor.Conveyor(root)
+    line._beat()
+    line.beat_at = None
+    line._beat()
+    captured = capsys.readouterr()
+    assert (captured.out + captured.err).count("cannot write the heartbeat") == 1
+
+
+def test_ledger_watch_error_falls_back_to_polling(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"write": {"kind": "script", "command": py(PASS)}}, ["write"])
+
+    def broken(*args, **kwargs):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(conveyor.ledger, "wait", broken)
+    monkeypatch.setattr(conveyor, "SLEEP_S", 0.01)
+    conveyor.Conveyor(root)._sleep()  # must return, not raise
+
+
+def test_each_new_stop_of_a_unit_gets_its_own_review(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"])
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0)
+    line = conveyor.Conveyor(root)
+    line.review_cfg = {"every_s": 1200, "command": ["unused"]}
+    monkeypatch.setattr(line, "_work_review", lambda job, command: None)
+    first = {"seq": 5, "reviews": [], "cost_today": 0.0, "asks": [],
+             "units": [{"id": "a", "state": "stopped", "stopped_seq": 3}]}
+    assert line._review(first) is True
+    line.review_job = None
+    second = {"seq": 9, "reviews": [], "cost_today": 0.0, "asks": [],
+              "units": [{"id": "a", "state": "stopped", "stopped_seq": 7},
+                        {"id": "c", "state": "working", "stopped_seq": None}]}
+    assert line._review(second) is True
+
+
+def test_review_gap_uses_the_last_review_time_from_the_ledger(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"])
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = conveyor.Conveyor(root)
+    line.review_cfg = {"every_s": 1200, "command": ["unused"]}
+    monkeypatch.setattr(line, "_work_review", lambda job, command: None)
+    restarted = {"seq": 4, "cost_today": 0.0, "asks": [], "units": [],
+                 "reviews": [{"seq": 4, "ts": now}]}
+    assert line._review(restarted) is False  # remembers the review it wrote before the restart
+    assert line.last_review_at is not None
+    later = {"seq": 9, "reviews": [{"seq": 4, "ts": now}], "cost_today": 0.0, "asks": [],
+             "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
+    assert line._review(later) is False  # inside the 60 s gap
+
+
+def test_merge_checks_get_a_deadline_and_report_each_process(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"merge": {"kind": "script", "builtin": "merge", "timeout_s": 5}},
+                     ["merge"])
+    seen = {}
+
+    def fake_merge(root_arg, unit, checks, run_checks):
+        seen["result"] = run_checks(checks, "cwd")
+        return {"ok": True, "checks": seen["result"], "note": ""}
+
+    def fake_run_checks(items, cwd, root_arg, unit, log, deadline=None, on_start=None, env=None):
+        seen["deadline"] = deadline
+        seen["on_start"] = on_start
+        return [{"name": "g", "ok": True}]
+
+    monkeypatch.setattr(conveyor.gitwork, "merge", fake_merge)
+    monkeypatch.setattr(conveyor.runner, "run_checks", fake_run_checks)
+    line = conveyor.Conveyor(root)
+    job = {"run": "r1", "unit": "a", "station": "merge", "title": "t", "gen": 0}
+    before = time.monotonic()
+    line._work_merge(job, {"kind": "script", "builtin": "merge", "timeout_s": 5})
+    assert before + 4 <= seen["deadline"] <= time.monotonic() + 5
+    assert seen["on_start"] is not None
+    assert line.results.get()["end"]["result"] == "pass"
+
+
+def test_refused_step_end_becomes_a_fail_end_and_frees_the_slot(tmp_path, monkeypatch):
+    stations = {"write": {"kind": "script", "command": py(PASS)}}
+    root = make_root(tmp_path, stations, ["write"])
+    add_unit(root, "a")
+    ledger.append(root, [{"type": "step_start", "unit": "a", "step": 0, "station": "write",
+                          "run": "r1", "attempt": 1, "pid": 1234, "pid_start": 77}],
+                  by="conveyor")
+    line = conveyor.Conveyor(root)
+    job = {"station": "write", "unit": "a", "title": "t", "run": "r1", "commit": False,
+           "started": True, "gen": 0, "step": 0, "route": ["write"], "attempt": 1}
+    line.jobs["r1"] = job
+    real = line._append
+    calls = []
+
+    def refuse_first(events):
+        calls.append(events)
+        if len(calls) == 1:
+            raise ledger.LedgerError("refused: too long")
+        return real(events)
+
+    monkeypatch.setattr(line, "_append", refuse_first)
+    assert line._write_end(job, {"result": "pass", "checks": [], "cost_usd": 0.0, "note": ""})
+    assert "r1" not in line.jobs
+    ends = of_type(root, "step_end", "a")
+    assert ends and ends[-1]["result"] == "fail"
+    assert "refused: too long" in ends[-1]["note"]
+
+
+def test_refused_step_end_before_any_start_writes_nothing_and_frees_the_slot(tmp_path, monkeypatch):
+    stations = {"write": {"kind": "script", "command": py(PASS)}}
+    root = make_root(tmp_path, stations, ["write"])
+    add_unit(root, "a")
+    line = conveyor.Conveyor(root)
+    job = {"station": "write", "unit": "a", "title": "t", "run": "r2", "commit": False,
+           "started": False, "gen": 0, "step": 0, "route": ["write"], "attempt": 1}
+    line.jobs["r2"] = job
+
+    def refuse(events):
+        raise ledger.LedgerError("refused: no room")
+
+    monkeypatch.setattr(line, "_append", refuse)
+    assert line._write_end(job, {"result": "pass", "checks": [], "cost_usd": 0.0, "note": ""})
+    assert "r2" not in line.jobs
+    assert of_type(root, "step_end", "a") == []
+
+
+def test_failure_of_a_step_started_before_resume_does_not_count_toward_line_stop(tmp_path):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"],
+                     stop_after=2)
+    line = conveyor.Conveyor(root)
+    line.paused_seen = {"bad"}
+    line._line_stop({"stations": {"bad": {}}})  # the station was resumed
+    assert line.generation["bad"] == 1
+    job = {"station": "bad", "unit": "a", "gen": 0, "run": "r1"}  # started while paused
+    line.jobs["r1"] = job
+    line._finish(job, {"result": "fail", "checks": [], "cost_usd": 0.0, "note": "x"})
+    assert "bad" not in line.streak

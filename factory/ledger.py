@@ -7,6 +7,7 @@ live in event.schema.json and are checked by _problem below.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import json
@@ -21,18 +22,23 @@ EVENT_TYPES = (
     "step_end", "station", "ask", "answer", "ask_close", "review",
 )
 BY_VALUES = ("user", "conveyor", "orchestrator", "cli")
+CONVEYOR_ONLY = ("step_start", "progress", "step_end", "review")
 ENVELOPE = ("v", "seq", "ts", "by")
 UNIT_FIELDS = ("goal", "title", "brief", "needs", "priority", "params")
 UNIT_VIEW_KEYS = (
     "id", "goal", "title", "brief", "route", "needs", "priority", "params",
-    "created_seq", "started_at", "finished_at", "stopped_reason", "goto_note",
-    "last_fail",
+    "created_seq", "started_at", "finished_at", "stopped_reason", "stopped_seq",
+    "goto_note", "last_fail", "arrived_seq",
 )
 SCHEMA_PATH = Path(__file__).with_name("event.schema.json")
 
 
 class LedgerError(ValueError):
     """A refused append, or a rule that a ledger line broke."""
+
+
+class BrokenLedger(LedgerError):
+    """The ledger file holds a bad line, so nothing can be appended until it is fixed."""
 
 
 def ledger_file(root):
@@ -114,7 +120,8 @@ def _problem(value, schema, root, where):
     if "enum" in schema and not any(_same(value, o) for o in schema["enum"]):
         return f"{where} is not an allowed value"
     if isinstance(value, str):
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        # fullmatch, so that a trailing newline cannot slip past the $ anchor
+        if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
             return f"{where} has a bad format"
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             return f"{where} is too long"
@@ -165,11 +172,6 @@ def _parse_line(raw, number):
     if problem is not None:
         return None, f"line {number}: {problem}"
     return event, None
-
-
-def _answered(ask):
-    """Return True when an ask has an answer on its current revision, or is closed."""
-    return ask is not None and (ask["closed"] or ask["answer"] is not None)
 
 
 def _is_done(unit):
@@ -296,6 +298,21 @@ class _Replay:
         ask = self.asks.get((uid + "-" + station)[:64])
         return ask if ask is not None and ask["unit"] == uid else None
 
+    def _stale(self, ask):
+        """True when a human-step ask was made before its unit arrived at that step again."""
+        unit = self.units.get(ask["unit"]) if ask["unit"] is not None else None
+        if unit is None:
+            return False
+        human_ids = {(unit["id"] + "-" + st)[:64] for st in unit["route"]
+                     if self.kinds.get(st) == "human"}
+        return ask["id"] in human_ids and ask["rev_seq"] <= unit["arrived_seq"]
+
+    def _answered_now(self, ask):
+        """True when an ask is closed, or has an answer on a revision that is not stale."""
+        if ask is None:
+            return False
+        return ask["closed"] or (ask["answer"] is not None and not self._stale(ask))
+
     # Derived state
 
     def _waiting(self, unit):
@@ -304,13 +321,13 @@ class _Replay:
         for need in unit["needs"]:
             kind, _, key = need.partition(":")
             if kind == "ask":
-                if not _answered(self.asks.get(key)):
+                if not self._answered_now(self.asks.get(key)):
                     asks.append(need)
             elif key not in self.units or not _is_done(self.units[key]):
                 units.append(need)
         if not _is_done(unit):
             station = unit["route"][unit["step"]]
-            if self.kinds.get(station) == "human" and not _answered(self._ask_for(unit["id"], station)):
+            if self.kinds.get(station) == "human" and not self._answered_now(self._ask_for(unit["id"], station)):
                 asks.append("ask:" + (unit["id"] + "-" + station)[:64])
         return units, asks
 
@@ -366,9 +383,9 @@ class _Replay:
             "id": uid, "route": list(route), "goal": None, "title": None,
             "brief": "", "needs": [], "priority": 0, "params": {},
             "created_seq": seq, "step": 0, "run": None, "stopped": False,
-            "stopped_reason": None, "dropped": False, "fails": {}, "rescues": 0,
-            "started_at": None, "finished_at": None, "goto_note": None,
-            "last_fail": None,
+            "stopped_reason": None, "stopped_seq": None, "dropped": False, "fails": {},
+            "rescues": 0, "started_at": None, "finished_at": None, "goto_note": None,
+            "last_fail": None, "arrived_seq": seq,
         }
 
     def _on_unit_drop(self, event):
@@ -389,7 +406,7 @@ class _Replay:
         if not 0 <= step < len(unit["route"]):
             raise LedgerError(f"step {step} is outside the route")
         unit.update(step=step, fails={}, stopped=False, stopped_reason=None,
-                    goto_note=event["note"], finished_at=None)
+                    goto_note=event["note"], finished_at=None, arrived_seq=event["seq"])
         if event["by"] == "orchestrator":
             unit["rescues"] += 1
         elif event["by"] in ("cli", "user"):
@@ -409,7 +426,7 @@ class _Replay:
         if self.kinds[station] == "human":
             if event["pid"] is not None:
                 raise LedgerError(f"human step {station} takes no process")
-            if not _answered(self._ask_for(unit["id"], station)):
+            if not self._answered_now(self._ask_for(unit["id"], station)):
                 raise LedgerError(f"human step {station} of {unit['id']} has no answered ask")
         elif event["pid"] is None:
             raise LedgerError(f"step {station} needs a pid")
@@ -445,8 +462,10 @@ class _Replay:
         run.update(ended=event["ts"], result=result, checks=event["checks"],
                    cost_usd=event["cost_usd"], note=note)
         unit["run"] = None
+        if goto is not None:
+            unit.update(step=goto, arrived_seq=event["seq"])
         if result == "pass":
-            unit.update(step=goto, last_fail=None, goto_note=None)
+            unit.update(last_fail=None, goto_note=None)
             if goto == route_len:
                 unit["finished_at"] = event["ts"]
         elif result == "fail":
@@ -461,10 +480,7 @@ class _Replay:
             if goto is None:
                 unit["stopped"] = True
                 unit["stopped_reason"] = note
-            else:
-                unit["step"] = goto
-        else:
-            unit["step"] = goto
+                unit["stopped_seq"] = event["seq"]
 
     def _on_station(self, event):
         self._known_station(event["id"])
@@ -482,7 +498,7 @@ class _Replay:
             "id": event["id"], "title": event["title"], "question": event["question"],
             "kind": kind, "options": options, "recommend": event.get("recommend"),
             "files": event.get("files", []), "unit": unit_id,
-            "rev": previous["rev"] + 1 if previous else 1,
+            "rev": previous["rev"] + 1 if previous else 1, "rev_seq": event["seq"],
             "answer": None, "closed": False,
         }
 
@@ -499,8 +515,8 @@ class _Replay:
         if event["by"] != "user":
             raise LedgerError("only the user answers an ask")
         ask = self._ask(event["ask"])
-        if ask["closed"]:
-            raise LedgerError(f"ask {ask['id']} is closed")
+        if ask["closed"] or self._stale(ask):
+            raise LedgerError(f"ask {ask['id']} is closed: its unit arrived again since it was asked")
         if event["rev"] != ask["rev"]:
             raise LedgerError(f"rev {event['rev']} is not current rev {ask['rev']}")
         answer = event["answer"]
@@ -515,7 +531,14 @@ class _Replay:
         })
 
     def _on_ask_close(self, event):
-        self._ask(event["ask"])["closed"] = True
+        ask = self._ask(event["ask"])
+        if ask["answer"] is None:
+            needing = [u["id"] for u in self.units.values()
+                       if not _is_done(u) and not u["dropped"]
+                       and (u["id"] == ask["unit"] or ("ask:" + ask["id"]) in u["needs"])]
+            if needing:
+                raise LedgerError(f"ask {ask['id']} has no answer and {', '.join(needing)} still need it")
+        ask["closed"] = True
 
     def _on_review(self, event):
         self.reviews.append({
@@ -566,15 +589,14 @@ class _Replay:
         )
         return view
 
-    @staticmethod
-    def _ask_view(ask):
-        if ask["closed"]:
+    def _ask_view(self, ask):
+        if ask["closed"] or self._stale(ask):
             state = "closed"
         elif ask["answer"] is not None:
             state = "answered"
         else:
             state = "open"
-        return dict({k: v for k, v in ask.items() if k != "closed"}, state=state)
+        return dict({k: v for k, v in ask.items() if k not in ("closed", "rev_seq")}, state=state)
 
     def _cost_today(self):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -623,10 +645,11 @@ def append(root, events, by):
     ledger_dir.mkdir(parents=True, exist_ok=True)
     with open(ledger_dir / ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        old = _read_bytes(root)
         replay = _Replay(_config(root))
-        replay.replay(_read_bytes(root))
+        replay.replay(old)
         if replay.error is not None:
-            raise LedgerError(f"ledger has an error, fix it before appending: {replay.error}")
+            raise BrokenLedger(f"ledger has an error, fix it before appending: {replay.error}")
         stamp = _now()
         written = []
         for index, raw in enumerate(events, start=1):
@@ -634,6 +657,8 @@ def append(root, events, by):
             problem = _schema_problem(event)
             if problem is not None:
                 raise LedgerError(f"event {index}: {problem}")
+            if by != "conveyor" and event["type"] in CONVEYOR_ONLY:
+                raise LedgerError(f"event {index}: only the conveyor writes {event['type']}")
             try:
                 replay.apply(event)
             except LedgerError as exc:
@@ -641,11 +666,22 @@ def append(root, events, by):
             written.append(event)
         replay.finish()
         blob = b"".join(_dump(event) for event in written)
-        with open(ledger_file(root), "ab") as handle:
+        _write_blob(root, blob, len(old))
+    return written
+
+
+def _write_blob(root, blob, old_len):
+    """Append blob and fsync it; on a failed write, cut the file back to old_len and raise."""
+    path = ledger_file(root)
+    try:
+        with open(path, "ab") as handle:
             handle.write(blob)
             handle.flush()
             os.fsync(handle.fileno())
-    return written
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.truncate(path, old_len)
+        raise
 
 
 def _size(root):
