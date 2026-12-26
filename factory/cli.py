@@ -1,7 +1,6 @@
 """The factory command line. Every command prints short lines; errors go to stderr with exit 1."""
 
 import argparse
-import importlib
 import json
 import os
 import shutil
@@ -12,12 +11,17 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from factory import conveyor, gitwork, ledger, schedule, server
+from factory import conveyor, gitwork, ledger, metrics, schedule, server
 
 STATUS_LINES = 25
 NEXT_LINES = 30
 DEFAULT_WIP = 1
 DEFAULT_WAIT_S = 60
+DEFAULT_MAX_RESCUES = 2
+ACTOR_ENV = "FACTORY_ACTOR"
+ACTOR_ORCHESTRATOR = "orchestrator"
+ADD_TYPES = ("goal", "unit")
+RESCUE_LIMIT = "rescue limit reached: ask the user"
 CONFIG_KEYS = ("name", "port", "stations", "default_route", "budget", "review",
                "station_stop_after", "git")
 STATION_KEYS = ("kind", "command", "prompt", "checks", "wip", "timeout_s", "retries",
@@ -35,6 +39,36 @@ STUB_CONFIG = {
 REPO_DIR = Path(__file__).resolve().parent.parent
 GITIGNORE_LINES = ("run/", "ledger/.lock", "__pycache__/", "*.pyc", ".pytest_cache/")
 ANSWER_REFUSED = "answers are given on the page"
+LAUNCHER_TEMPLATE = '''#!/usr/bin/env python3
+"""Launcher for this factory project, written by `factory init`.
+
+It runs bin/factory of the install this project was made with, and uses this
+project as the factory root unless FACTORY_ROOT is set. FACTORY_HOME, when set,
+names another install folder.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+INSTALL = __INSTALL__
+
+
+def main():
+    """Run the install's bin/factory on the arguments; one error line if the install is gone."""
+    home = Path(os.environ.get("FACTORY_HOME") or INSTALL)
+    command = home / "bin" / "factory"
+    if not command.is_file():
+        print(f"factory: no factory install at {home}; set FACTORY_HOME", file=sys.stderr)
+        return 1
+    project = Path(__file__).resolve().parent.parent
+    os.environ.setdefault("FACTORY_ROOT", str(project))
+    os.execv(sys.executable, [sys.executable, str(command), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
 
 
 class CliError(Exception):
@@ -76,12 +110,30 @@ def _read_events(source):
     return items
 
 
+def _actor():
+    """Who writes: orchestrator when FACTORY_ACTOR says so, cli when it is unset, else an error."""
+    value = os.environ.get(ACTOR_ENV)
+    if value is None:
+        return "cli"
+    if value == ACTOR_ORCHESTRATOR:
+        return value
+    raise CliError(f"{ACTOR_ENV} must be {ACTOR_ORCHESTRATOR} or unset, not {value!r}")
+
+
 def _append(root, events):
-    """Append events as the cli and return how many were written."""
+    """Append events as the actor of this command and return how many were written."""
+    by = _actor()
     try:
-        return len(ledger.append(root, events, by="cli"))
+        return len(ledger.append(root, events, by=by))
     except ledger.LedgerError as exc:
         raise CliError(str(exc)) from None
+
+
+def _only_types(events, allowed, command):
+    """Refuse the whole batch when one event is not of an allowed type."""
+    for event in events:
+        if event.get("type") not in allowed:
+            raise CliError(f"{command} takes {' or '.join(allowed)} events, not {event.get('type')!r}")
 
 
 def _load_config(root):
@@ -112,6 +164,10 @@ def _problems(root):
     if not isinstance(config, dict):
         return ["factory.json must hold an object"]
     out = [f"unknown key {key!r}" for key in config if key not in CONFIG_KEYS]
+    out += _budget_problems(config.get("budget"))
+    out += _review_problems(config.get("review"))
+    if config.get("review") is not None and not Path(root, "bin", "factory").is_file():
+        out.append("no bin/factory: the orchestrator cannot run without it; init writes one")
     stations = config.get("stations") or {}
     if not isinstance(stations, dict):
         return out + ["stations must be an object"]
@@ -124,6 +180,44 @@ def _problems(root):
     state = ledger.load(root)
     if state["error"] is not None:
         out.append(f"ledger error: {state['error']}")
+    return out
+
+
+def _is_amount(value):
+    """True for a number of dollars: a non-negative int or float, not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def _is_count(value):
+    """True for a non-negative whole number, not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _budget_problems(budget):
+    """Problems of the budget section. Absent or null means no caps; else an object of amounts."""
+    if budget is None:
+        return []
+    if not isinstance(budget, dict):
+        return ["budget must be an object"]
+    return [f"budget.{key} must be a number"
+            for key in ("run_usd", "day_usd")
+            if budget.get(key) is not None and not _is_amount(budget[key])]
+
+
+def _review_problems(review):
+    """Problems of the review section. Absent or null means no review; else an object."""
+    if review is None:
+        return []
+    if not isinstance(review, dict):
+        return ["review must be an object"]
+    out = []
+    for key in ("every_s", "max_rescues"):
+        if key in review and not _is_count(review[key]):
+            out.append(f"review.{key} must be a whole number")
+    command = review.get("command")
+    if command is not None and not (isinstance(command, list)
+                                    and all(isinstance(item, str) for item in command)):
+        out.append("review.command must be a list of strings")
     return out
 
 
@@ -267,11 +361,19 @@ def _next_lines(state, config):
     return _cap(fixed, [("units", others)], NEXT_LINES)
 
 
+def launcher_text(install):
+    """The bin/factory launcher of a project, pointing at the install folder."""
+    return LAUNCHER_TEMPLATE.replace("__INSTALL__", repr(str(install)))
+
+
 def cmd_init(args):
-    """Write factory.json, agents/, the ledger folder and the .gitignore lines."""
+    """Write factory.json, agents/, the ledger folder, bin/factory and the .gitignore lines."""
     target = Path(args.path).resolve()
     if (target / "factory.json").exists():
         raise CliError(f"{target / 'factory.json'} exists; not overwriting")
+    launcher = target / "bin" / "factory"
+    if launcher.exists():
+        raise CliError(f"{launcher} exists; not overwriting")
     target.mkdir(parents=True, exist_ok=True)
     config = dict(STUB_CONFIG, name=target.name)
     source = REPO_DIR / "factory.json"
@@ -285,6 +387,9 @@ def cmd_init(args):
     agents_dst.mkdir(exist_ok=True)
     (target / "ledger").mkdir(exist_ok=True)
     Path(target, "ledger", "ledger.jsonl").touch(exist_ok=True)
+    launcher.parent.mkdir(exist_ok=True)
+    launcher.write_text(launcher_text(REPO_DIR), encoding="utf-8")
+    launcher.chmod(0o755)
     gi = target / ".gitignore"
     have = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
     add = [line for line in GITIGNORE_LINES if line not in have]
@@ -306,21 +411,13 @@ def cmd_run(args, root):
 
 
 def cmd_serve(args, root):
-    """Hand over to factory.server, which arrives in another branch."""
-    try:
-        module = importlib.import_module("factory.server")
-    except ImportError:
-        raise CliError("serve needs factory.server, which is not in this checkout") from None
-    return module.serve(root)
+    """Serve the dashboard for this root until Ctrl-C. The line does not run."""
+    return server.serve(root)
 
 
 def cmd_kaizen(args, root):
     """Print the plain-text flow facts from factory.metrics."""
-    try:
-        module = importlib.import_module("factory.metrics")
-    except ImportError:
-        raise CliError("kaizen needs factory.metrics, which is not in this checkout") from None
-    text = module.kaizen(_state(root), _load_config(root), datetime.now(timezone.utc))
+    text = metrics.kaizen(_state(root), _load_config(root), datetime.now(timezone.utc))
     print(text)
     return 0
 
@@ -403,27 +500,45 @@ def cmd_check(args, root):
 
 
 def cmd_add(args, root):
-    """Append goal and unit events from a file or stdin."""
+    """Append goal and unit events from a file or stdin; any other event refuses the batch."""
     events = _read_events(args.source)
+    _only_types(events, ADD_TYPES, "add")
     written = _append(root, events)
     print(f"added {written} event(s)")
     return 0
 
 
 def cmd_ask(args, root):
-    """Open asks from a file or stdin; each item must be an ask."""
+    """Open asks from a file or stdin; any other event refuses the batch."""
     events = _read_events(args.source)
     for event in events:
         event.setdefault("type", "ask")
-        if event["type"] != "ask":
-            raise CliError(f"ask takes ask events, not {event['type']!r}")
+    _only_types(events, ("ask",), "ask")
     written = _append(root, events)
     print(f"opened {written} ask(s)")
     return 0
 
 
+def _max_rescues(config):
+    """The rescue limit from factory.json's review section, else the default."""
+    review = config.get("review")
+    if not isinstance(review, dict):
+        return DEFAULT_MAX_RESCUES
+    return review.get("max_rescues", DEFAULT_MAX_RESCUES)
+
+
+def _check_rescue_limit(root, unit_id):
+    """Refuse an orchestrator retry once the unit has used up its rescues."""
+    limit = _max_rescues(_load_config(root))
+    unit = next((u for u in _state(root)["units"] if u["id"] == unit_id), None)
+    if unit is not None and unit["rescues"] >= limit:
+        raise CliError(RESCUE_LIMIT)
+
+
 def cmd_retry(args, root):
-    """Retry a unit from a step, with a note."""
+    """Retry a unit from a step, with a note. The orchestrator is refused past the rescue limit."""
+    if _actor() == ACTOR_ORCHESTRATOR:
+        _check_rescue_limit(root, args.unit)
     event = {"type": "unit_retry", "id": args.unit, "note": args.note, "from_step": args.from_step}
     _append(root, [event])
     print(f"retry {args.unit}")

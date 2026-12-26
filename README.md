@@ -15,14 +15,20 @@ This copies `examples/demo` to a new temporary folder, adds 12 units of pretend 
 ## Start a real project
 
 ```
-bin/factory init ~/work/my-line        # writes factory.json, agents/, the ledger folder
+bin/factory init ~/work/my-line        # writes factory.json, agents/, the ledger folder, bin/factory
 # edit ~/work/my-line/factory.json: name, git base, station commands
 bin/factory --root ~/work/my-line add goals-and-units.json
 bin/factory --root ~/work/my-line up   # line and dashboard together, until Ctrl-C
 bin/factory --root ~/work/my-line check
 ```
 
-`--root` may be left out when you are inside the folder that holds `factory.json`. `up` refuses to start when `check` finds a problem.
+`init` writes `factory.json`, a copy of `agents/`, the `ledger/` folder with an empty ledger, the `.gitignore` lines, and `bin/factory`. It refuses to run when `factory.json` or `bin/factory` already exists, and writes nothing in that case.
+
+`bin/factory` in a project is a small launcher. It runs the `bin/factory` of the install that made the project, with the project as the factory root. The install path is written into the launcher at `init`. Set `FACTORY_HOME` to a different install folder to use that one instead. If the install is gone, the launcher prints one line that names the missing folder and exits 1. Its `FACTORY_ROOT` default is the project; `--root` still wins.
+
+`--root` may be left out when you are inside the folder that holds `factory.json`. `up` refuses to start when `check` finds a problem. `check` also reports a missing `bin/factory` when `review` is set, because the orchestrator runs through it. A project made before `bin/factory` existed needs a copy of one from a new `init`.
+
+`FACTORY_ACTOR` sets who writes the events of a command. The orchestrator's review sets it to `orchestrator`; unset means `cli`; any other value is an error. The orchestrator may retry a unit only `review.max_rescues` times (2 by default) without a person's retry in between. After that its retry is refused with `rescue limit reached: ask the user`. A retry by a person resets the count.
 
 Port 8990 may be taken. Either start with `bin/factory --root ~/work/my-line up --port N`, or set `"port"` in `factory.json` once. The address is printed when the dashboard starts.
 
