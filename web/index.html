@@ -1,0 +1,1319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Factory</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --floor: #eef1f3;
+  --card: #ffffff;
+  --ink: #1d2629;
+  --muted: #4f5a60;
+  --line: #cdd5da;
+  --accent: #0b6e99;
+  --on-accent: #ffffff;
+  --focus: #0b6e99;
+  --working: #1f5fae;
+  --needs: #8a5300;
+  --stopped: #b3261e;
+  --done: #1e7a3c;
+  --ready: #5b6670;
+  --blocked: #4a535a;
+  --blocked-bg: #dfe4e8;
+  --error-bg: #b3261e;
+  --on-error: #ffffff;
+  --bar-track: #dde3e7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --floor: #101517;
+    --card: #1a2226;
+    --ink: #e6ecef;
+    --muted: #b9c3c9;
+    --line: #37454b;
+    --accent: #6cc0e6;
+    --on-accent: #0b1214;
+    --focus: #8fd3f0;
+    --working: #8ab8f0;
+    --needs: #f2b84b;
+    --stopped: #ff8c82;
+    --done: #7fd69c;
+    --ready: #b9c3c9;
+    --blocked: #c7d0d5;
+    --blocked-bg: #2c363b;
+    --error-bg: #8e1f18;
+    --bar-track: #2a343a;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body {
+  background: var(--floor);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  line-height: 1.4;
+}
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 1.3rem; font-weight: 700; }
+h2 { font-size: 1.1rem; font-weight: 700; margin-bottom: 10px; }
+h3 { font-size: 1rem; font-weight: 700; overflow-wrap: anywhere; }
+.muted { color: var(--muted); }
+.small { font-size: .9rem; }
+main, .top { max-width: 1240px; margin: 0 auto; padding: 0 16px; }
+main { display: grid; gap: 16px; padding-bottom: 32px; }
+.top { padding-top: 16px; display: grid; gap: 8px; }
+.top-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
+.line-state { color: var(--muted); }
+.big { font-size: clamp(2.2rem, 7vw, 3.8rem); font-weight: 800; line-height: 1.05; overflow-wrap: anywhere; }
+.big-word { font-weight: 600; }
+.of { color: var(--muted); font-size: 1.05rem; }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 20px; color: var(--muted); }
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 16px;
+  min-width: 0;
+}
+.split { display: grid; gap: 16px; }
+@media (min-width: 900px) { .split { grid-template-columns: 1fr 1fr; } }
+.bar {
+  height: 6px;
+  background: var(--bar-track);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.bar > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 200ms ease-out;
+}
+.bar.running > i { background: var(--working); }
+@media (prefers-reduced-motion: reduce) { .bar > i { transition: none; } }
+.error-bar {
+  background: var(--error-bg);
+  color: var(--on-error);
+  border-radius: 4px;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.conn {
+  border: 1px solid var(--needs);
+  color: var(--needs);
+  border-radius: 4px;
+  padding: 6px 12px;
+}
+.s-working { --c: var(--working); }
+.s-needs_human { --c: var(--needs); }
+.s-stopped { --c: var(--stopped); }
+.s-ready { --c: var(--ready); }
+.s-blocked { --c: var(--blocked); }
+.s-done { --c: var(--done); }
+.s-dropped { --c: var(--muted); }
+.chip {
+  display: inline-block;
+  color: var(--c, var(--ink));
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 7px;
+  font-size: .85rem;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.chip.s-blocked { background: var(--blocked-bg); border-color: var(--blocked-bg); }
+button, input, select, textarea { font: inherit; color: var(--ink); }
+button {
+  min-height: 40px;
+  padding: 6px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--card);
+  cursor: pointer;
+}
+button.primary { background: var(--accent); color: var(--on-accent); }
+button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+button:disabled { opacity: .6; cursor: default; }
+input, select, textarea {
+  background: var(--card);
+  border: 1px solid var(--muted);
+  border-radius: 4px;
+  padding: 6px 8px;
+  min-height: 40px;
+  max-width: 100%;
+}
+textarea { width: 100%; min-height: 80px; resize: vertical; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+a { color: var(--accent); overflow-wrap: anywhere; }
+
+/* Waiting for you */
+.asks { display: grid; gap: 16px; }
+.ask { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 14px; }
+.ask:first-child { border-top: 0; padding-top: 0; }
+.ask-recommend, .ask-holds { color: var(--muted); }
+.ask-changed { color: var(--needs); font-weight: 700; }
+.ask > button { justify-self: start; }
+#waiting-section > h2 { margin-bottom: 14px; }
+.ask-files { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 10px; }
+.ask-file a { display: grid; gap: 4px; justify-items: start; max-width: 180px; }
+.ask-file img { width: 160px; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 4px; }
+.ask-form { display: grid; gap: 8px; }
+.choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.note-wrap { display: grid; gap: 4px; }
+.note-wrap label { color: var(--muted); }
+.ask-status { color: var(--done); font-weight: 600; }
+.ask-error { color: var(--stopped); font-weight: 700; overflow-wrap: anywhere; }
+.ask-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.empty { color: var(--muted); }
+
+/* The line */
+.line { display: flex; align-items: stretch; gap: 12px; overflow-x: auto; padding-bottom: 6px; }
+.station {
+  flex: 0 0 200px;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 10px;
+}
+.station-head {
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 4px;
+  min-height: 150px;
+}
+.station.paused {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath d='M0 8L8 0' stroke='%238a969d' stroke-width='2'/%3E%3C/svg%3E");
+}
+.station-head, .unit, .qrow { background: var(--card); }
+.mark {
+  justify-self: start;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 0 6px;
+  font-size: .85rem;
+  font-weight: 700;
+}
+.slots { display: grid; gap: 8px; }
+.slot { min-height: 74px; border-radius: 4px; }
+.slot.free { border: 1px dashed var(--muted); }
+.unit {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--c, var(--line));
+  border-radius: 4px;
+  padding: 8px;
+  min-width: 0;
+}
+.unit-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+.unit-goal, .unit-attempt, .unit-progress, .unit-time { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+.queue { display: grid; gap: 6px; align-content: start; }
+.qrow {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-size: .9rem;
+  overflow-wrap: anywhere;
+}
+.qrow-time { display: block; color: var(--muted); font-size: .85rem; }
+.queue-more { color: var(--muted); font-size: .9rem; }
+
+/* Stopped */
+.stop-list { display: grid; gap: 12px; }
+.stop { display: grid; gap: 6px; border: 1px solid var(--stopped); border-radius: 4px; padding: 10px; }
+.stop-next { font-weight: 700; }
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: .85rem;
+  background: var(--floor);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 8px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+/* Goals */
+.goal-list { display: grid; gap: 12px; }
+.goal-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.goal-states { color: var(--muted); font-size: .9rem; }
+
+/* All units */
+.table-tools { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; margin-bottom: 10px; }
+.table-tools label { display: grid; gap: 2px; font-size: .9rem; color: var(--muted); }
+.table-tools input { width: min(320px, 100%); }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 640px; }
+th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+th { font-size: .9rem; color: var(--muted); font-weight: 600; }
+td { overflow-wrap: anywhere; }
+.steps { display: inline-flex; gap: 2px; }
+.steps > span { width: 10px; height: 10px; border: 1px solid var(--muted); border-radius: 2px; }
+.steps > span.on { background: var(--accent); border-color: var(--accent); }
+.steps > span.cur { background: var(--working); border-color: var(--working); }
+
+/* Charts and lists */
+#chart { width: 100%; height: auto; display: block; }
+#chart .bar-g { cursor: default; }
+#chart .bar-g rect { fill: var(--accent); }
+#chart .bar-g:focus-visible rect, #chart .bar-g:hover rect { fill: var(--working); }
+#chart text { fill: var(--muted); font-size: 11px; }
+.chart-value { min-height: 1.4em; margin-top: 6px; }
+.plain-list { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+.decision { display: grid; gap: 2px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.decision-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.replaced { color: var(--muted); border: 1px solid var(--muted); border-radius: 4px; padding: 0 6px; font-size: .85rem; }
+summary { cursor: pointer; font-weight: 700; min-height: 32px; }
+details > summary:focus-visible { outline: 3px solid var(--focus); }
+
+@media (max-width: 760px) {
+  main, .top { padding-left: 12px; padding-right: 12px; }
+  .card { padding: 12px; }
+  .station { flex-basis: 220px; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-row">
+    <h1 id="name">Factory</h1>
+    <p id="line-state" class="line-state"></p>
+  </div>
+  <p id="error-bar" class="error-bar" role="alert" hidden></p>
+  <p id="conn" class="conn" role="status" hidden></p>
+  <p class="big"><span id="left">0</span> <span class="big-word">units left</span></p>
+  <p id="of" class="of"></p>
+  <div id="progress" class="bar"><i></i></div>
+  <p class="meta"><span id="eta"></span><span id="cost"></span></p>
+</header>
+
+<main>
+  <section class="card" id="waiting-section" aria-labelledby="waiting-title">
+    <h2 id="waiting-title">Waiting for you (<span id="waiting-count" aria-live="polite">0</span>)</h2>
+    <p id="waiting-empty" class="empty">Nothing is waiting for you. The line goes on.</p>
+    <div id="waiting-list" class="asks"></div>
+  </section>
+
+  <section class="card" aria-labelledby="line-title">
+    <h2 id="line-title">The line</h2>
+    <div id="line" class="line"></div>
+  </section>
+
+  <section class="card" id="stopped-section" aria-labelledby="stopped-title" hidden>
+    <h2 id="stopped-title">Stopped (<span id="stopped-count">0</span>)</h2>
+    <div id="stopped-list" class="stop-list"></div>
+  </section>
+
+  <section class="card" aria-labelledby="goals-title">
+    <h2 id="goals-title">Goals</h2>
+    <p id="goals-empty" class="empty">No goals yet.</p>
+    <div id="goals" class="goal-list"></div>
+  </section>
+
+  <section class="card" aria-labelledby="units-title">
+    <h2 id="units-title">All units</h2>
+    <div class="table-tools">
+      <label>Filter units
+        <input id="filter-text" type="search" autocomplete="off">
+      </label>
+      <label>State
+        <select id="filter-state"></select>
+      </label>
+      <p id="table-count" class="muted small"></p>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Title</th><th>Goal</th><th>State</th><th>Step</th><th>Why it waits</th><th>Started</th><th>Finished</th></tr>
+        </thead>
+        <tbody id="units-body"></tbody>
+      </table>
+    </div>
+    <p style="margin-top: 10px;"><button type="button" id="show-more" hidden>Show more</button></p>
+  </section>
+
+  <div class="split">
+    <section class="card" aria-labelledby="chart-title">
+      <h2 id="chart-title">Done over time</h2>
+      <svg id="chart" viewBox="0 0 490 150" role="group" aria-label="Units done per hour, last 24 hours"></svg>
+      <p id="chart-value" class="chart-value small" aria-live="off">Move over a bar to see its count.</p>
+      <p id="chart-summary" class="small"></p>
+    </section>
+    <section class="card" aria-labelledby="failures-title">
+      <h2 id="failures-title">Most frequent failed checks</h2>
+      <p id="failures-empty" class="empty">No failed checks yet.</p>
+      <ul id="failures" class="plain-list"></ul>
+    </section>
+  </div>
+
+  <section class="card" aria-labelledby="decisions-title">
+    <details>
+      <summary id="decisions-title">Decisions made (<span id="decision-count">0</span>)</summary>
+      <p id="decisions-empty" class="empty" style="margin-top: 8px;">No decisions yet.</p>
+      <div id="decisions"></div>
+    </details>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var POLL_MS = 2000;
+  var TABLE_STEP = 200;
+  var STATE_ORDER = ["working", "needs_human", "stopped", "ready", "blocked", "done", "dropped"];
+  var STATE_WORDS = {
+    working: "working",
+    needs_human: "needs you",
+    stopped: "stopped",
+    ready: "ready",
+    blocked: "blocked",
+    done: "done",
+    dropped: "dropped"
+  };
+  var IMAGE_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
+  var MODEL_RE = /\.glb$/i;
+
+  var params = new URLSearchParams(window.location.search);
+  var caseQuery = params.has("case") ? "?case=" + encodeURIComponent(params.get("case")) : "";
+
+  var data = null;
+  var lastOk = null;
+  var failing = false;
+  var timer = null;
+  var now = new Date();
+  var unitList = [];
+  var unitById = new Map();
+  var goalById = new Map();
+  var unitCards = new Map();
+  var tableLimit = TABLE_STEP;
+  var tableFilter = { text: "", state: "" };
+  var cardCounter = 0;
+  var nodes = {};
+
+  // ---- small helpers -------------------------------------------------
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function setText(node, text) {
+    var value = text === null || text === undefined ? "" : String(text);
+    if (node.textContent !== value) { node.textContent = value; }
+  }
+
+  function setHidden(node, hidden) {
+    if (node.hidden !== hidden) { node.hidden = hidden; }
+  }
+
+  // Update keyed children in place: nodes are reused, so focus, scroll and typed text survive.
+  function sync(parent, items, keyOf, make, update) {
+    var map = parent.__byKey || (parent.__byKey = new Map());
+    var keep = new Set();
+    items.forEach(function (item, index) {
+      var key = keyOf(item, index);
+      keep.add(key);
+      var node = map.get(key);
+      if (!node) {
+        node = make(item, index);
+        map.set(key, node);
+      }
+      update(node, item, index);
+      if (parent.children[index] !== node) {
+        parent.insertBefore(node, parent.children[index] || null);
+      }
+    });
+    map.forEach(function (node, key) {
+      if (!keep.has(key)) {
+        node.remove();
+        map.delete(key);
+      }
+    });
+  }
+
+  function clock(date) {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  function duration(ms) {
+    var minutes = Math.max(0, Math.floor(ms / 60000));
+    if (minutes < 1) { return "under 1 min"; }
+    var hours = Math.floor(minutes / 60);
+    var rest = minutes % 60;
+    return hours === 0 ? rest + " min" : hours + " h " + rest + " min";
+  }
+
+  function money(value) {
+    return "$" + Number(value || 0).toFixed(2);
+  }
+
+  function setFill(bar, ratio) {
+    var clamped = Math.max(0, Math.min(1, ratio || 0));
+    bar.firstChild.style.width = (clamped * 100).toFixed(1) + "%";
+  }
+
+  function unitTitle(id) {
+    var unit = unitById.get(id);
+    return unit ? unit.title : id;
+  }
+
+  function goalTitle(id) {
+    var goal = goalById.get(id);
+    return goal ? goal.title : id;
+  }
+
+  function stationOf(unit) {
+    return unit.route && unit.route[unit.step] ? unit.route[unit.step] : "";
+  }
+
+  function stateWord(state) {
+    return STATE_WORDS[state] || state;
+  }
+
+  function waitingText(unit) {
+    if (unit.state === "done") { return ""; }
+    if (unit.state === "dropped") { return "Dropped"; }
+    if (unit.state === "stopped") { return unit.stopped_reason || "Stopped"; }
+    if (unit.state === "needs_human") { return "Waiting for you"; }
+    if (unit.state === "ready") { return "Waiting for a free slot"; }
+    if (unit.state === "working") { return "In progress"; }
+    var parts = (unit.waiting_on || []).map(function (item) {
+      var pieces = String(item).split(":");
+      if (pieces[0] === "unit") { return "unit " + unitTitle(pieces[1]) + " to finish"; }
+      if (pieces[0] === "ask") { return "your answer to " + pieces[1]; }
+      return String(item);
+    });
+    return parts.join("; ");
+  }
+
+  function runOf(unit) {
+    if (!data || !unit.run) { return null; }
+    return (data.state.runs || []).find(function (run) { return run.run === unit.run; }) || null;
+  }
+
+  // ---- header and connection ------------------------------------------
+
+  function renderHeader() {
+    var state = data.state;
+    var metrics = data.metrics;
+    var config = data.config;
+    setText(nodes.name, config.name || "Factory");
+    setText(nodes.left, metrics.left);
+    setText(nodes.of, "of " + metrics.total + " total");
+    setFill(nodes.progress, metrics.total > 0 ? metrics.done / metrics.total : 0);
+    renderEta(metrics);
+    setText(nodes.cost, "Cost today " + money(state.cost_today) + " of " + money(config.budget.day_usd) + " daily limit");
+    setText(nodes.lineState, data.conveyor_alive ? "Line running" : "Line stopped: start it with bin/factory run");
+    setHidden(nodes.errorBar, !state.error);
+    setText(nodes.errorBar, state.error ? "Line error: " + state.error : "");
+  }
+
+  function renderEta(metrics) {
+    var text = metrics.eta_reason || "No estimate yet";
+    if (metrics.eta) {
+      var when = new Date(metrics.eta);
+      var ahead = when - new Date();
+      text = "Estimated finish " + clock(when) + " (" + (ahead > 0 ? "in " + duration(ahead) : "any moment now") + ")";
+    }
+    setText(nodes.eta, text);
+  }
+
+  function renderConn() {
+    setHidden(nodes.conn, !failing);
+    if (failing) {
+      setText(nodes.conn, lastOk ? "No connection since " + clock(lastOk) : "No connection yet. Retrying.");
+    }
+  }
+
+  // ---- waiting for you -------------------------------------------------
+
+  function holdsText(ask) {
+    var ids = [];
+    if (ask.unit) { ids.push(ask.unit); }
+    unitList.forEach(function (unit) {
+      if ((unit.waiting_on || []).indexOf("ask:" + ask.id) !== -1 && ids.indexOf(unit.id) === -1) {
+        ids.push(unit.id);
+      }
+    });
+    return ids.length ? "Holds up: " + ids.map(unitTitle).join(", ") : "Holds up no units right now.";
+  }
+
+  function fileItem(askId, name) {
+    var item = el("li", "ask-file");
+    var link = el("a");
+    link.href = "/files/" + encodeURIComponent(askId) + "/" + encodeURIComponent(name);
+    if (IMAGE_RE.test(name)) {
+      var image = el("img");
+      image.alt = name;
+      image.loading = "lazy";
+      image.src = link.href;
+      link.appendChild(image);
+      link.appendChild(el("span", "small", name));
+    } else if (MODEL_RE.test(name)) {
+      link.textContent = name + " (3D model)";
+    } else {
+      link.textContent = name;
+    }
+    item.appendChild(link);
+    return item;
+  }
+
+  function buildChoices(card, options) {
+    card.choices.replaceChildren();
+    card.buttons = new Map();
+    options.forEach(function (option) {
+      var button = el("button", "", option.label);
+      button.type = "button";
+      button.setAttribute("aria-pressed", "false");
+      button.addEventListener("click", function () {
+        card.pick = option.id;
+        refreshPick(card);
+      });
+      card.buttons.set(option.id, button);
+      card.choices.appendChild(button);
+    });
+  }
+
+  function refreshPick(card) {
+    card.buttons.forEach(function (button, id) {
+      button.setAttribute("aria-pressed", String(id === card.pick));
+    });
+    setHidden(card.noteWrap, card.kind === "approve" && card.pick !== "change");
+  }
+
+  function makeAskCard(ask) {
+    cardCounter += 1;
+    var card = {
+      id: ask.id,
+      kind: ask.kind,
+      rev: null,
+      pick: null,
+      changing: false,
+      changed: false,
+      sentAt: null,
+      sig: null,
+      buttons: new Map()
+    };
+    var node = el("article", "ask");
+    node.setAttribute("aria-label", "Question: " + ask.id);
+    card.title = el("h3");
+    card.question = el("p");
+    card.recommend = el("p", "ask-recommend");
+    card.changedNote = el("p", "ask-changed", "This question changed, please look again");
+    card.files = el("ul", "ask-files");
+    card.holds = el("p", "ask-holds");
+    card.form = el("div", "ask-form");
+    card.choices = el("div", "choices");
+    card.choices.setAttribute("role", "group");
+    card.choices.setAttribute("aria-label", "Answer");
+    card.noteWrap = el("div", "note-wrap");
+    card.noteLabel = el("label");
+    card.note = el("textarea");
+    card.note.id = "note-" + cardCounter;
+    card.note.rows = 3;
+    card.noteLabel.htmlFor = card.note.id;
+    card.noteWrap.appendChild(card.noteLabel);
+    card.noteWrap.appendChild(card.note);
+    card.error = el("p", "ask-error");
+    card.error.setAttribute("role", "alert");
+    setHidden(card.error, true);
+    card.status = el("p", "ask-status");
+    card.send = el("button", "primary", "Send answer");
+    card.send.type = "button";
+    card.changeBtn = el("button", "", "Change my answer");
+    card.changeBtn.type = "button";
+    var actions = el("div", "ask-actions");
+    actions.appendChild(card.send);
+    card.form.appendChild(card.choices);
+    card.form.appendChild(card.noteWrap);
+    card.form.appendChild(actions);
+    if (card.kind === "approve") {
+      buildChoices(card, [{ id: "yes", label: "Approve" }, { id: "change", label: "Ask for a change" }]);
+      card.noteLabel.textContent = "What should change (required)";
+      card.sig = "approve";
+    } else if (card.kind === "choice") {
+      card.noteLabel.textContent = "Note (optional)";
+    } else {
+      card.choices.hidden = true;
+      card.noteLabel.textContent = "Your answer (required)";
+    }
+    node.append(card.title, card.question, card.recommend, card.changedNote, card.files, card.holds,
+      card.form, card.status, card.error, card.changeBtn);
+    node._card = card;
+    card.send.addEventListener("click", function () { sendAnswer(card); });
+    card.changeBtn.addEventListener("click", function () {
+      card.changing = true;
+      renderWaiting();
+      var first = card.form.querySelector("button, textarea");
+      if (first) { first.focus(); }
+    });
+    return node;
+  }
+
+  function setupChoices(card, ask) {
+    if (card.kind !== "choice") { return; }
+    var sig = JSON.stringify(ask.options || []);
+    if (sig === card.sig) { return; }
+    card.sig = sig;
+    card.pick = null;
+    buildChoices(card, ask.options || []);
+    refreshPick(card);
+  }
+
+  function showError(card, message) {
+    setText(card.error, message);
+    setHidden(card.error, !message);
+  }
+
+  function answerBody(card) {
+    var typed = card.note.value;
+    if (card.kind === "text") {
+      if (!typed.trim()) { return "Write your answer first."; }
+      return { ask: card.id, rev: card.rev, answer: "text", note: typed };
+    }
+    if (!card.pick) {
+      return card.kind === "approve" ? "Choose Approve or Ask for a change first." : "Choose an option first.";
+    }
+    if (card.pick === "change" && !typed.trim()) { return "Write what should change first."; }
+    var note = card.kind === "approve" && card.pick === "yes" ? "" : typed;
+    return { ask: card.id, rev: card.rev, answer: card.pick, note: note };
+  }
+
+  function sendAnswer(card) {
+    var body = answerBody(card);
+    if (typeof body === "string") {
+      showError(card, body);
+      return;
+    }
+    card.send.disabled = true;
+    showError(card, "");
+    fetch("/api/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store"
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (json) {
+        return { ok: response.ok, json: json };
+      });
+    }).then(function (result) {
+      if (result.ok) {
+        card.sentAt = new Date();
+        card.changing = false;
+        card.changed = false;
+      } else {
+        showError(card, result.json.error || "The answer was not sent. Try again.");
+      }
+    }).catch(function () {
+      showError(card, "The answer was not sent. Check the connection and try again.");
+    }).then(function () {
+      card.send.disabled = false;
+      renderWaiting();
+      poll();
+    });
+  }
+
+  function statusText(card, answered) {
+    if (!data.can_answer) { return "Answer on the main computer."; }
+    if (!answered) { return ""; }
+    if (card.changing) { return "Change your answer below, then send it again."; }
+    if (card.sentAt) { return "Sent " + clock(card.sentAt) + ". Work goes on by itself."; }
+    return "Answered. Work goes on by itself.";
+  }
+
+  function updateAskCard(node, ask) {
+    var card = node._card;
+    var answered = ask.state === "answered";
+    var canAnswer = Boolean(data.can_answer);
+    if (card.rev !== null && card.rev !== ask.rev) { card.changed = true; }
+    card.rev = ask.rev;
+    setText(card.title, ask.title);
+    setText(card.question, ask.question);
+    setText(card.recommend, ask.recommend ? "Recommendation: " + ask.recommend : "");
+    setHidden(card.recommend, !ask.recommend);
+    setHidden(card.changedNote, !card.changed);
+    setText(card.holds, holdsText(ask));
+    sync(card.files, ask.files || [], function (name) { return name; },
+      function (name) { return fileItem(ask.id, name); }, function () {});
+    setupChoices(card, ask);
+    setHidden(card.form, !(canAnswer && (!answered || card.changing)));
+    setHidden(card.changeBtn, !(canAnswer && answered && !card.changing));
+    setText(card.status, statusText(card, answered));
+    if (card.kind === "approve") { refreshPick(card); }
+  }
+
+  function renderWaiting() {
+    if (!data) { return; }
+    var list = data.state.asks.filter(function (ask) { return ask.state !== "closed"; });
+    var open = list.filter(function (ask) { return ask.state === "open"; }).length;
+    setText(nodes.waitingCount, open);
+    setHidden(nodes.waitingEmpty, list.length > 0);
+    sync(nodes.waitingList, list, function (ask) { return ask.id; }, makeAskCard, function (node, ask) {
+      updateAskCard(node, ask);
+    });
+    return open;
+  }
+
+  // ---- the line --------------------------------------------------------
+
+  function unitCard(id) {
+    var node = unitCards.get(id);
+    if (!node) {
+      node = makeUnitCard();
+      unitCards.set(id, node);
+    }
+    return node;
+  }
+
+  function makeUnitCard() {
+    var node = el("article", "unit");
+    node._p = {
+      top: el("div", "unit-top"),
+      title: el("h3"),
+      chip: el("span", "chip"),
+      goal: el("p", "unit-goal"),
+      attempt: el("p", "unit-attempt"),
+      bar: el("div", "bar"),
+      progress: el("p", "unit-progress"),
+      time: el("p", "unit-time")
+    };
+    node._p.bar.appendChild(el("i"));
+    node._p.top.append(node._p.title, node._p.chip);
+    node.append(node._p.top, node._p.goal, node._p.attempt, node._p.bar, node._p.progress, node._p.time);
+    return node;
+  }
+
+  function updateUnitCard(node, unit) {
+    var p = node._p;
+    var run = runOf(unit);
+    node.className = "unit s-" + unit.state;
+    setText(p.title, unit.title);
+    setText(p.chip, stateWord(unit.state));
+    p.chip.className = "chip s-" + unit.state;
+    setText(p.goal, goalTitle(unit.goal));
+    setHidden(p.attempt, unit.attempt <= 1);
+    setText(p.attempt, "Attempt " + unit.attempt);
+    setFill(p.bar, unit.progress);
+    var reported = Boolean(run && run.total > 0);
+    p.bar.classList.toggle("running", Boolean(run) && !reported);
+    var note = run && run.note ? " · " + run.note : "";
+    var progressText = "";
+    if (reported) {
+      progressText = (run.done || 0) + " of " + run.total + note;
+    } else if (run) {
+      progressText = "running" + note;
+    } else if (unit.state === "needs_human") {
+      progressText = "Waiting for you";
+    }
+    setText(p.progress, progressText);
+    node._since = unit.state === "working" && run && run.started ? Date.parse(run.started) : null;
+    setText(p.time, node._since ? "running " + duration(now - node._since) : "");
+  }
+
+  function updateSlot(slot, index, units) {
+    var unit = units[index];
+    if (!unit) {
+      slot.classList.add("free");
+      slot.replaceChildren();
+      return;
+    }
+    slot.classList.remove("free");
+    var card = unitCard(unit.id);
+    if (card.parentNode !== slot || slot.firstChild !== card) {
+      slot.replaceChildren(card);
+    }
+    updateUnitCard(card, unit);
+  }
+
+  function makeStation(id) {
+    var column = el("section", "station");
+    column.setAttribute("aria-label", "Station " + id);
+    column.head = el("header", "station-head");
+    column.name = el("h3");
+    column.kind = el("p", "small muted");
+    column.busy = el("p", "small");
+    column.queue = el("p", "small");
+    column.cycle = el("p", "small muted");
+    column.mark = el("p", "mark", "Bottleneck");
+    column.paused = el("p", "small");
+    column.head.append(column.name, column.mark, column.kind, column.busy, column.queue, column.cycle, column.paused);
+    column.slots = el("div", "slots");
+    column.rows = el("div", "queue");
+    column.more = el("p", "queue-more");
+    column.append(column.head, column.slots, column.rows, column.more);
+    return column;
+  }
+
+  function makeQueueRow() {
+    return el("div", "qrow");
+  }
+
+  function updateStation(column, id, ctx) {
+    var config = (ctx.config.stations || {})[id] || {};
+    var stats = (ctx.metrics.stations || {})[id] || {};
+    var station = (ctx.state.stations || {})[id] || {};
+    var paused = Boolean(station.paused);
+    column.classList.toggle("paused", paused);
+    setText(column.name, id);
+    setText(column.kind, config.kind ? "Kind: " + config.kind : "");
+    setText(column.busy, "Busy " + (stats.busy || 0) + " of " + (stats.wip || 0));
+    setText(column.queue, "Queue " + (stats.queue || 0));
+    setText(column.cycle, stats.cycle_s ? "Usual time " + duration(stats.cycle_s * 1000) : "Usual time not known yet");
+    setHidden(column.mark, ctx.metrics.bottleneck !== id);
+    setHidden(column.paused, !paused);
+    setText(column.paused, paused ? "Paused: " + (station.reason || "no reason given") : "");
+    var here = unitList.filter(function (unit) { return stationOf(unit) === id; });
+    var working = here.filter(function (unit) {
+      return unit.state === "working" || unit.state === "needs_human";
+    });
+    var queued = here.filter(function (unit) { return unit.state === "ready"; });
+    var slotIndexes = [];
+    for (var i = 0; i < (stats.wip || 0); i += 1) { slotIndexes.push(i); }
+    sync(column.slots, slotIndexes, function (index) { return index; }, function () {
+      return el("div", "slot free");
+    }, function (slot, index) {
+      updateSlot(slot, index, working);
+    });
+    sync(column.rows, queued.slice(0, 6), function (unit) { return unit.id; }, makeQueueRow,
+      function (row, unit) { setText(row, unit.title); });
+    setText(column.more, queued.length > 6 ? "and " + (queued.length - 6) + " more" : "");
+  }
+
+  function makeDoneColumn() {
+    var column = el("section", "station");
+    column.setAttribute("aria-label", "Done");
+    column.head = el("header", "station-head");
+    column.name = el("h3", "", "Done");
+    column.count = el("p", "small");
+    column.head.append(column.name, column.count);
+    column.rows = el("div", "queue");
+    column.append(column.head, column.rows);
+    return column;
+  }
+
+  function makeDoneRow() {
+    var row = el("div", "qrow");
+    row.label = el("span");
+    row.when = el("span", "qrow-time");
+    row.append(row.label, row.when);
+    return row;
+  }
+
+  function updateDoneColumn(column, ctx) {
+    var done = unitList.filter(function (unit) { return unit.state === "done"; });
+    done.sort(function (a, b) { return String(b.finished_at).localeCompare(String(a.finished_at)); });
+    setText(column.count, "Done: " + done.length);
+    sync(column.rows, done.slice(0, 5), function (unit) { return unit.id; }, makeDoneRow, function (row, unit) {
+      setText(row.label, unit.title);
+      setText(row.when, unit.finished_at ? clock(new Date(unit.finished_at)) : "");
+    });
+  }
+
+  function renderLine() {
+    var ctx = { state: data.state, metrics: data.metrics, config: data.config, units: unitList };
+    var ids = Object.keys(data.metrics.stations || {});
+    var keys = ids.map(function (id) { return { id: id }; });
+    keys.push({ id: "__done" });
+    sync(nodes.line, keys, function (item) { return item.id; }, function (item) {
+      return item.id === "__done" ? makeDoneColumn() : makeStation(item.id);
+    }, function (column, item) {
+      if (item.id === "__done") { updateDoneColumn(column, ctx); } else { updateStation(column, item.id, ctx); }
+    });
+    unitCards.forEach(function (node, id) {
+      if (!unitById.has(id)) {
+        node.remove();
+        unitCards.delete(id);
+      }
+    });
+  }
+
+  function renderRunningTimes() {
+    unitCards.forEach(function (node) {
+      if (node._since) { setText(node._p.time, "running " + duration(now - node._since)); }
+    });
+  }
+
+  // ---- stopped ----------------------------------------------------------
+
+  function makeStop() {
+    var node = el("article", "stop");
+    node._p = {
+      title: el("h3"),
+      station: el("p", "small"),
+      reason: el("p"),
+      checks: el("p", "small"),
+      next: el("p", "stop-next"),
+      details: el("details"),
+      summary: el("summary", "", "Last output"),
+      tail: el("pre")
+    };
+    node._p.details.append(node._p.summary, node._p.tail);
+    node.append(node._p.title, node._p.station, node._p.reason, node._p.checks, node._p.next, node._p.details);
+    return node;
+  }
+
+  function updateStop(node, unit) {
+    var p = node._p;
+    var fail = unit.last_fail || {};
+    var checks = fail.checks || [];
+    var rescued = unit.rescues >= data.config.review.max_rescues;
+    setText(p.title, unit.title);
+    setText(p.station, "Station: " + (fail.station || stationOf(unit) || "unknown"));
+    setText(p.reason, "Reason: " + (unit.stopped_reason || fail.note || "no reason given"));
+    setText(p.checks, "Failed checks: " + (checks.length ? checks.map(function (c) { return c.name; }).join(", ") : "none"));
+    setText(p.next, rescued ? "Needs a decision" : "The orchestrator looks at this next");
+    var tails = checks.filter(function (c) { return c.tail; }).map(function (c) {
+      return c.name + ":\n" + c.tail;
+    });
+    setText(p.tail, tails.length ? tails.join("\n\n") : "No output kept.");
+  }
+
+  function renderStopped() {
+    var list = unitList.filter(function (unit) { return unit.state === "stopped"; });
+    setText(nodes.stoppedCount, list.length);
+    setHidden(nodes.stoppedSection, list.length === 0);
+    sync(nodes.stoppedList, list, function (unit) { return unit.id; }, makeStop, updateStop);
+  }
+
+  // ---- goals ----------------------------------------------------------
+
+  function makeGoal() {
+    var node = el("div");
+    node._p = {
+      name: el("span", "", ""),
+      count: el("span", "small"),
+      bar: el("div", "bar"),
+      states: el("p", "goal-states")
+    };
+    node._p.bar.appendChild(el("i"));
+    var top = el("div", "goal-top");
+    top.append(node._p.name, node._p.count);
+    node.append(top, node._p.bar, node._p.states);
+    return node;
+  }
+
+  function updateGoal(node, goal) {
+    var p = node._p;
+    setText(p.name, goal.title);
+    setText(p.count, goal.units_done + " of " + goal.units + " done");
+    setFill(p.bar, goal.units ? goal.units_done / goal.units : 0);
+    var counts = {};
+    unitList.forEach(function (unit) {
+      if (unit.goal === goal.id) { counts[unit.state] = (counts[unit.state] || 0) + 1; }
+    });
+    var parts = STATE_ORDER.filter(function (state) { return counts[state]; }).map(function (state) {
+      return counts[state] + " " + stateWord(state);
+    });
+    setText(p.states, parts.length ? parts.join(", ") : "No units yet.");
+  }
+
+  function renderGoals() {
+    var goals = data.state.goals || [];
+    setHidden(nodes.goalsEmpty, goals.length > 0);
+    sync(nodes.goals, goals, function (goal) { return goal.id; }, makeGoal, updateGoal);
+  }
+
+  // ---- all units table -------------------------------------------------
+
+  function makeRow(unit) {
+    var row = el("tr");
+    row.dataset.id = unit.id;
+    row._cells = [];
+    for (var i = 0; i < 7; i += 1) {
+      var cell = el("td");
+      row._cells.push(cell);
+      row.appendChild(cell);
+    }
+    row._cells[0].textContent = unit.title;
+    row._cells[3].appendChild(el("span", "steps"));
+    return row;
+  }
+
+  function clockOrDash(value) {
+    return value ? clock(new Date(value)) : "-";
+  }
+
+  function updateRow(row, unit) {
+    var cells = row._cells;
+    setText(cells[0], unit.title);
+    setText(cells[1], goalTitle(unit.goal));
+    var chip = cells[2].firstChild;
+    if (!chip) {
+      chip = el("span");
+      cells[2].appendChild(chip);
+    }
+    chip.className = "chip s-" + unit.state;
+    setText(chip, stateWord(unit.state));
+    updateSteps(cells[3].firstChild, unit);
+    setText(cells[4], waitingText(unit));
+    setText(cells[5], clockOrDash(unit.started_at));
+    setText(cells[6], clockOrDash(unit.finished_at));
+  }
+
+  function updateSteps(box, unit) {
+    if (box.childElementCount !== unit.steps) {
+      var squares = [];
+      for (var i = 0; i < unit.steps; i += 1) { squares.push(el("span")); }
+      box.replaceChildren(...squares);
+    }
+    Array.prototype.forEach.call(box.children, function (square, index) {
+      var on = unit.state === "done" || index < unit.step;
+      var current = unit.state !== "done" && index === unit.step;
+      square.className = on ? "on" : (current ? "cur" : "");
+    });
+    box.setAttribute("aria-label", "step " + Math.min(unit.step + 1, unit.steps) + " of " + unit.steps);
+  }
+
+  function rowText(unit) {
+    return [unit.title, goalTitle(unit.goal), stateWord(unit.state), unit.id].join(" ").toLowerCase();
+  }
+
+  function renderTable() {
+    var matched = unitList.filter(function (unit) {
+      return (!tableFilter.state || unit.state === tableFilter.state) &&
+        (!tableFilter.text || rowText(unit).indexOf(tableFilter.text) !== -1);
+    });
+    var shown = new Set(matched.slice(0, tableLimit).map(function (unit) { return unit.id; }));
+    sync(nodes.tbody, unitList, function (unit) { return unit.id; }, makeRow, updateRow);
+    Array.prototype.forEach.call(nodes.tbody.children, function (row) {
+      setHidden(row, !shown.has(row.dataset.id));
+    });
+    setText(nodes.tableCount, "Showing " + shown.size + " of " + matched.length + " matching units (" + unitList.length + " in all)");
+    setHidden(nodes.showMore, matched.length <= tableLimit);
+  }
+
+  // ---- done over time and failures ------------------------------------
+
+  function makeChart() {
+    var svg = nodes.chart;
+    var ns = "http://www.w3.org/2000/svg";
+    for (var i = 0; i < 24; i += 1) {
+      var group = document.createElementNS(ns, "g");
+      group.setAttribute("class", "bar-g");
+      group.setAttribute("tabindex", "0");
+      group.setAttribute("role", "img");
+      var rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", String(10 + i * 20));
+      rect.setAttribute("width", "14");
+      var title = document.createElementNS(ns, "title");
+      group.append(rect, title);
+      group.addEventListener("pointerenter", showBar);
+      group.addEventListener("focus", showBar);
+      svg.appendChild(group);
+      if (i % 6 === 5) {
+        var label = document.createElementNS(ns, "text");
+        label.setAttribute("x", String(10 + i * 20 + 7));
+        label.setAttribute("y", "140");
+        label.setAttribute("text-anchor", "middle");
+        svg.appendChild(label);
+      }
+    }
+  }
+
+  function hourLabel(item) {
+    if (!item || !item.hour) { return ""; }
+    return String(new Date(item.hour).getHours()).padStart(2, "0") + ":00";
+  }
+
+  function showBar(event) {
+    var group = event.currentTarget;
+    setText(nodes.chartValue, group.__label + ": " + group.__value + " done");
+  }
+
+  function renderChart() {
+    var items = (data.metrics.done_by_hour || []).slice(-24);
+    while (items.length < 24) { items.unshift(null); }
+    var values = items.map(function (item) { return item ? Number(item.done) || 0 : 0; });
+    var max = Math.max(1, Math.max.apply(null, values));
+    var groups = nodes.chart.querySelectorAll(".bar-g");
+    var labels = nodes.chart.querySelectorAll("text");
+    var labelIndex = 0;
+    values.forEach(function (value, index) {
+      var group = groups[index];
+      var rect = group.firstChild;
+      var label = hourLabel(items[index]);
+      var height = Math.round((value / max) * 100);
+      rect.setAttribute("y", String(120 - height));
+      rect.setAttribute("height", String(height));
+      group.__value = value;
+      group.__label = label;
+      setText(group.lastChild, label + ": " + value + " done");
+      if (index % 6 === 5) {
+        setText(labels[labelIndex], label);
+        labelIndex += 1;
+      }
+    });
+    var total = values.reduce(function (sum, value) { return sum + value; }, 0);
+    setText(nodes.chartSummary, total + " done in the last 24 hours.");
+  }
+
+  function renderFailures() {
+    var list = data.metrics.top_failures || [];
+    setHidden(nodes.failuresEmpty, list.length > 0);
+    sync(nodes.failures, list, function (item) { return item.station + "/" + item.check; }, function () {
+      return el("li");
+    }, function (node, item) {
+      setText(node, item.check + " at " + item.station + ": " + item.count + (item.count === 1 ? " time" : " times"));
+    });
+  }
+
+  // ---- decisions ----------------------------------------------------------
+
+  function decisionText(item, ask) {
+    var answer = item.answer;
+    var text;
+    if (answer === "yes") { text = "Approved"; }
+    else if (answer === "change") { text = "Asked for a change"; }
+    else if (answer === "text") { text = "Answered"; }
+    else {
+      var option = ((ask && ask.options) || []).find(function (choice) { return choice.id === answer; });
+      text = option ? option.label : String(answer);
+    }
+    return item.note ? text + ": " + item.note : text;
+  }
+
+  function decisionReplaced(list, item, ask) {
+    var index = list.indexOf(item);
+    var newer = list.slice(0, index).some(function (other) {
+      return other.ask === item.ask && other.rev === item.rev;
+    });
+    return newer || Boolean(ask && ask.rev > item.rev);
+  }
+
+  function renderDecisions() {
+    var list = data.state.decisions || [];
+    var asks = new Map((data.state.asks || []).map(function (ask) { return [ask.id, ask]; }));
+    setText(nodes.decisionCount, list.length);
+    setHidden(nodes.decisionsEmpty, list.length > 0);
+    sync(nodes.decisions, list, function (item) { return String(item.seq); }, function () {
+      var item = el("div", "decision");
+      item._p = { head: el("div", "decision-head"), title: el("strong"), replaced: el("span", "replaced", "replaced"),
+        time: el("span", "small muted"), text: el("p") };
+      item._p.head.append(item._p.title, item._p.replaced, item._p.time);
+      item.append(item._p.head, item._p.text);
+      return item;
+    }, function (node, item) {
+      var ask = asks.get(item.ask);
+      setText(node._p.title, ask ? ask.title : item.ask);
+      setHidden(node._p.replaced, !decisionReplaced(list, item, ask));
+      setText(node._p.time, item.ts ? clock(new Date(item.ts)) : "");
+      setText(node._p.text, decisionText(item, ask));
+    });
+  }
+
+  // ---- whole page -----------------------------------------------------------
+
+  function renderTitle(waiting) {
+    document.title = (waiting > 0 ? "(" + waiting + ") " : "") + (data.config.name || "Factory");
+  }
+
+  function renderAll() {
+    renderConn();
+    if (!data) { return; }
+    now = new Date();
+    unitList = data.state.units || [];
+    unitById = new Map(unitList.map(function (unit) { return [unit.id, unit]; }));
+    goalById = new Map((data.state.goals || []).map(function (goal) { return [goal.id, goal]; }));
+    renderHeader();
+    var waiting = renderWaiting();
+    renderTitle(waiting);
+    renderLine();
+    renderStopped();
+    renderGoals();
+    renderTable();
+    renderChart();
+    renderFailures();
+    renderDecisions();
+    renderRunningTimes();
+  }
+
+  function schedule(ms) {
+    clearTimeout(timer);
+    timer = setTimeout(poll, ms);
+  }
+
+  function poll() {
+    clearTimeout(timer);
+    fetch("/api/state" + caseQuery, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) { throw new Error("HTTP " + response.status); }
+      return response.json();
+    }).then(function (body) {
+      data = body;
+      lastOk = new Date();
+      failing = false;
+    }, function () {
+      failing = true;
+    }).then(function () {
+      try {
+        renderAll();
+      } finally {
+        schedule(POLL_MS);
+      }
+    });
+  }
+
+  function init() {
+    var ids = ["name", "line-state", "error-bar", "conn", "left", "of", "progress", "eta", "cost",
+      "waiting-count", "waiting-empty", "waiting-list", "line", "stopped-section", "stopped-count",
+      "stopped-list", "goals", "goals-empty", "filter-text", "filter-state", "table-count", "units-body",
+      "show-more", "chart", "chart-value", "chart-summary", "failures-empty", "failures", "decision-count",
+      "decisions-empty", "decisions"];
+    ids.forEach(function (id) {
+      var key = id.replace(/-([a-z])/g, function (match, letter) { return letter.toUpperCase(); });
+      nodes[key] = document.getElementById(id);
+    });
+    nodes.tbody = nodes.unitsBody;
+    makeChart();
+    var states = [["", "All states"]].concat(STATE_ORDER.map(function (state) {
+      return [state, stateWord(state)];
+    }));
+    states.forEach(function (pair) {
+      var option = el("option", "", pair[1]);
+      option.value = pair[0];
+      nodes.filterState.appendChild(option);
+    });
+    nodes.filterText.addEventListener("input", function () {
+      tableFilter.text = nodes.filterText.value.trim().toLowerCase();
+      tableLimit = TABLE_STEP;
+      renderTable();
+    });
+    nodes.filterState.addEventListener("change", function () {
+      tableFilter.state = nodes.filterState.value;
+      tableLimit = TABLE_STEP;
+      renderTable();
+    });
+    nodes.showMore.addEventListener("click", function () {
+      tableLimit += TABLE_STEP;
+      renderTable();
+    });
+    setInterval(function () {
+      if (!data) { return; }
+      now = new Date();
+      renderHeader();
+      renderRunningTimes();
+    }, 1000);
+    poll();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
