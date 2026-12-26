@@ -4,6 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -313,3 +316,141 @@ def test_user_checkout_unchanged_after_full_cycle(tmp_path):
     gitwork.remove(root, "b")
     gitwork.remove(root, "a")
     assert snapshot() == before
+
+
+def is_detached(path):
+    """True when the worktree at path has a detached head."""
+    done = subprocess.run(
+        ["git", "-C", str(path), "symbolic-ref", "-q", "HEAD"], capture_output=True
+    )
+    return done.returncode != 0
+
+
+def test_checks_see_old_branch_and_merged_file(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "shared.txt", "from a\n")
+    commit_file(root, "b", "other.txt", "b\n")
+    before = integration_sha(root)
+    seen = {}
+
+    def run_checks(checks, cwd):
+        seen["branch_during"] = integration_sha(root)
+        seen["file_in_checks"] = (Path(cwd) / "shared.txt").exists()
+        assert gitwork.refresh(root, "b") is None
+        seen["b_has_file"] = (Path(gitwork.ensure(root, "b")) / "shared.txt").exists()
+        return [{"name": "t", "ok": True}]
+
+    result = gitwork.merge(root, "a", [{"name": "t"}], run_checks)
+    assert result["ok"] is True
+    assert seen == {"branch_during": before, "file_in_checks": True, "b_has_file": False}
+    assert integration_sha(root) != before
+    assert (integration_path(root) / "shared.txt").exists()
+
+
+def test_kill_during_checks_leaves_branch_and_next_merges_work(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    before = integration_sha(root)
+    marker = tmp_path / "in_checks"
+    code = textwrap.dedent(f"""
+        import time
+        from pathlib import Path
+        from factory import gitwork
+
+        def run_checks(checks, cwd):
+            Path({str(marker)!r}).write_text("started")
+            time.sleep(60)
+            return []
+
+        gitwork.merge({str(root)!r}, "a", [], run_checks)
+    """)
+    repo = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONPATH": str(repo)}
+    child = subprocess.Popen([sys.executable, "-c", code], env=env)
+    try:
+        deadline = time.monotonic() + 20
+        while not marker.exists():
+            assert time.monotonic() < deadline, "child never reached the checks"
+            time.sleep(0.05)
+        child.kill()
+        child.wait(timeout=10)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+    assert integration_sha(root) == before
+
+    failing = gitwork.merge(root, "a", [{"name": "t"}], lambda c, cwd: [{"name": "t", "ok": False}])
+    assert failing["ok"] is False
+    assert integration_sha(root) == before
+    assert run_git(integration_path(root), "status", "--porcelain") == ""
+
+    commit_file(root, "c", "g.txt", "y\n")
+    assert gitwork.merge(root, "c", [], pass_checks)["ok"] is True
+    assert (integration_path(root) / "g.txt").exists()
+    assert not (integration_path(root) / "f.txt").exists()
+    assert run_git(root, "rev-parse", "--verify", "refs/heads/unit/a")
+
+
+def test_branch_move_refused_when_branch_moved_during_checks(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    other = run_git(root, "rev-parse", "refs/heads/unit/a")
+
+    def move_branch(checks, cwd):
+        run_git(root, "update-ref", "refs/heads/factory/integration", other)
+        return [{"name": "t", "ok": True}]
+
+    result = gitwork.merge(root, "a", [], move_branch)
+    assert result["ok"] is False
+    assert "moved during the checks" in result["note"]
+    assert integration_sha(root) == other
+    assert run_git(integration_path(root), "status", "--porcelain") == ""
+
+
+def test_integration_worktree_on_branch_is_detached_by_merge(tmp_path):
+    root = make_root(tmp_path)
+    gitwork.ensure(root, "a")
+    path = integration_path(root)
+    run_git(root, "worktree", "remove", "--force", str(path))
+    run_git(root, "worktree", "add", str(path), "factory/integration")
+    assert is_detached(path) is False
+    commit_file(root, "a", "f.txt", "x\n")
+    assert gitwork.merge(root, "a", [], pass_checks)["ok"] is True
+    assert is_detached(path) is True
+    assert (path / "f.txt").exists()
+
+
+def test_guard_refuses_unit_folder_that_is_not_a_worktree(tmp_path):
+    root = make_root(tmp_path)
+    fake = Path(root, "run", "worktrees", "a")
+    fake.mkdir(parents=True)
+    (fake / "f.txt").write_text("plain\n")
+    watched = [root / "README.md", root / "factory.json", root / ".git" / "index", root / ".git" / "HEAD"]
+
+    def snapshot():
+        return [p.read_bytes() for p in watched] + [run_git(root, "status", "--porcelain")]
+
+    before = snapshot()
+    with pytest.raises(GitError, match="not its own git worktree"):
+        gitwork.commit_all(root, "a", "must not commit")
+    assert snapshot() == before
+    assert (fake / "f.txt").read_text() == "plain\n"
+
+
+def test_guard_refuses_integration_folder_that_is_not_a_worktree(tmp_path):
+    root = make_root(tmp_path)
+    run_git(root, "branch", "factory/integration", "main")
+    fake = integration_path(root)
+    fake.mkdir(parents=True)
+    (fake / "f.txt").write_text("plain\n")
+    watched = [root / "README.md", root / "factory.json", root / ".git" / "index", root / ".git" / "HEAD"]
+
+    def snapshot():
+        return [p.read_bytes() for p in watched] + [run_git(root, "status", "--porcelain")]
+
+    before = snapshot()
+    with pytest.raises(GitError, match="not its own git worktree"):
+        gitwork.merge(root, "a", [], pass_checks)
+    assert snapshot() == before
+    assert (fake / "f.txt").read_text() == "plain\n"
