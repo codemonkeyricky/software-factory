@@ -1,6 +1,9 @@
 """Mock factory server for web/index.html: a made-up state, no ledger, stdlib only.
 
-Run: python3 tests/mock_server.py [PORT]   (default 9131, bound to 127.0.0.1)
+Run: python3 tests/mock_server.py [PORT] [--fixture PATH]   (default 9131, bound to 127.0.0.1)
+
+Every field has the shape ledger.load and metrics.compute return. With --fixture,
+GET /api/state returns the JSON file at PATH instead of the made-up state.
 
 Routes: GET / (the page), GET /api/state[?case=normal|empty|error|noanswer|done],
 POST /api/answer (checked like the contract), GET /files/<ask>/<name>,
@@ -22,6 +25,9 @@ BODY_LIMIT = 16 * 1024
 ROUTE = ["plan", "build", "check", "signoff"]
 CASES = ("normal", "empty", "error", "noanswer", "done")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+DONE_BY_HOUR = [0, 0, 1, 0, 2, 3, 0, 1, 0, 0, 0, 0, 2, 1, 0, 4, 0, 0, 0, 0, 1, 0, 0, 2]
+RUN_MINUTES_AGO = {"u3": 40, "u4": 9, "u5": 5}
+FIXTURE = None
 
 CONFIG = {
     "name": "Mock factory",
@@ -93,21 +99,32 @@ def utc_now():
 
 
 def iso(moment):
-    """Format a UTC moment the way the ledger does."""
+    """Format a UTC moment the way the ledger stamps events (ends in Z)."""
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_offset(moment):
+    """Format a UTC moment the way metrics.compute does (datetime isoformat)."""
+    return moment.isoformat()
 
 
 def unit(uid, title, goal, state, step, **fields):
     """One unit as ledger.load returns it, with defaults for every field."""
     base = {
         "id": uid,
-        "title": title,
         "goal": goal,
+        "title": title,
         "brief": f"Brief for {title}.",
         "route": ROUTE,
         "needs": [],
         "priority": 5,
         "params": {},
+        "created_seq": 1,
+        "started_at": None,
+        "finished_at": None,
+        "stopped_reason": None,
+        "goto_note": None,
+        "last_fail": None,
         "state": state,
         "step": step,
         "steps": len(ROUTE),
@@ -116,12 +133,6 @@ def unit(uid, title, goal, state, step, **fields):
         "progress": 0.0,
         "run": None,
         "waiting_on": [],
-        "last_fail": None,
-        "goto_note": None,
-        "stopped_reason": None,
-        "created_seq": 1,
-        "started_at": None,
-        "finished_at": None,
     }
     base.update(fields)
     return base
@@ -141,7 +152,7 @@ def normal_units(tick, now):
         unit("u2", "Print the lid", "g1", "done", 4, progress=1.0,
              started_at=ago(150), finished_at=ago(20)),
         unit("u3", "Draft the hinge", "g1", "working", 1, attempt=2, progress=hinge,
-             run="r3", started_at=ago(40)),
+             run="r3", started_at=ago(180)),
         unit("u4", "Cut the gears", "g2", "working", 1, progress=gears, run="r4",
              started_at=ago(9)),
         unit("u5", "Sand the arm", "g2", "working", 0, progress=0.5, run="r5",
@@ -178,28 +189,29 @@ def done_units(now):
 
 
 def run_fields(item):
-    """Reported progress of an open run; u4 reports no total, so no percentage."""
+    """Progress reported by an open run. Runs with no progress report 0, 0 and no note."""
     if item["id"] == "u3":
         total = 20
         return {"done": round(item["progress"] * total), "total": total, "note": "fitting pins"}
     if item["id"] == "u4":
-        return {"done": None, "total": None, "note": None}
-    return {"done": None, "total": None, "note": "waiting for the tool"}
+        return {"done": 0, "total": 0, "note": None}
+    return {"done": 0, "total": 0, "note": "waiting for the tool"}
 
 
-def run_rows(units, started):
+def run_rows(units, now):
     """Open runs for the working units, in the shape of state.runs."""
     rows = []
     for item in units:
         if item["run"] is None:
             continue
+        started = now - timedelta(minutes=RUN_MINUTES_AGO.get(item["id"], 5))
         rows.append(dict({
             "run": item["run"],
             "unit": item["id"],
             "step": item["step"],
             "station": ROUTE[item["step"]],
             "attempt": item["attempt"],
-            "started": item["started_at"] or started,
+            "started": iso(started),
             "ended": None,
             "result": None,
             "cost_usd": 0.0,
@@ -224,12 +236,16 @@ def asks_with_state(asks):
 
 
 def decisions():
-    """Two decisions, newest first; the older one was replaced."""
+    """Answers given, newest first, in the shape of state.decisions."""
     return [
-        {"id": "d2", "title": "Use 0.35 mm clearance on the hinge", "text": "Approved",
-         "ts": "2026-12-26T13:10:00Z", "replaced": False},
-        {"id": "d1", "title": "Print the lid in PETG", "text": "Changed to PLA",
-         "ts": "2026-12-26T09:40:00Z", "replaced": True},
+        {"seq": 44, "ts": "2026-12-26T13:10:00Z", "ask": "choose-finish", "rev": 1,
+         "answer": "matte", "note": ""},
+        {"seq": 43, "ts": "2026-12-26T12:05:00Z", "ask": "paint-note", "rev": 1,
+         "answer": "text", "note": "Dark green"},
+        {"seq": 40, "ts": "2026-12-26T11:50:00Z", "ask": "u7-signoff", "rev": 1,
+         "answer": "change", "note": "Recheck the left pin"},
+        {"seq": 35, "ts": "2026-12-26T09:40:00Z", "ask": "paint-note", "rev": 1,
+         "answer": "text", "note": "Blue"},
     ]
 
 
@@ -242,6 +258,14 @@ def goals_for(case):
         {"id": "g2", "title": "Hand-cranked gear", "priority": 2, "units": 4, "units_done": 0},
         {"id": "g3", "title": "Sensor and finish", "priority": 3, "units": 3, "units_done": 0},
     ]
+
+
+def done_by_hour(now, case):
+    """Done units for each of the last 24 hours, oldest first, as metrics.compute gives them."""
+    current = now.replace(minute=0, second=0, microsecond=0)
+    counts = [0] * 24 if case == "empty" else DONE_BY_HOUR
+    return [{"hour": iso_offset(current - timedelta(hours=23 - i)), "done": n}
+            for i, n in enumerate(counts)]
 
 
 def metrics(units, now, case):
@@ -264,24 +288,24 @@ def metrics(units, now, case):
         }
     finished = left == 0
     if case == "empty":
-        eta_reason = "Not enough finished units to estimate"
+        eta_reason = "not enough data yet"
     elif finished:
-        eta_reason = "Nothing left to do"
+        eta_reason = "all done"
     else:
-        eta_reason = None
+        eta_reason = ""
     return {
         "left": left,
         "done": done,
         "total": total,
-        "eta": None if finished or case == "empty" else iso(now + timedelta(hours=2, minutes=10)),
+        "eta": None if finished or case == "empty" else iso_offset(now + timedelta(hours=2, minutes=10)),
         "eta_reason": eta_reason,
         "stations": stations,
         "bottleneck": None if case == "empty" else "build",
         "top_failures": [] if case == "empty" else [
-            {"name": "fit-test", "count": 3},
-            {"name": "lint", "count": 1},
+            {"station": "check", "check": "fit-test", "count": 3},
+            {"station": "build", "check": "lint", "count": 1},
         ],
-        "done_by_hour": [0, 0, 1, 0, 2, 3, 0, 1, 0, 0, 0, 0, 2, 1, 0, 4, 0, 0, 0, 0, 1, 0, 0, 2],
+        "done_by_hour": done_by_hour(now, case),
     }
 
 
@@ -305,7 +329,7 @@ def build_state(case, tick):
             "stations": {"check": {"paused": True, "reason": "3 units failed in a row"}} if rich else {},
             "asks": asks,
             "decisions": decisions() if rich else [],
-            "runs": run_rows(units, iso(now)),
+            "runs": run_rows(units, now),
             "reviews": [],
             "cost_today": 0.0 if case == "empty" else 3.42,
         },
@@ -382,6 +406,9 @@ class Handler(BaseHTTPRequestHandler):
         if parts.path == "/":
             self.send_bytes(200, "text/html; charset=utf-8", PAGE.read_bytes())
         elif parts.path == "/api/state":
+            if FIXTURE is not None:
+                self.send_json(200, json.loads(Path(FIXTURE).read_text(encoding="utf-8")))
+                return
             with LOCK:
                 TICK[0] += 1
                 tick = TICK[0]
@@ -445,8 +472,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    """Start the mock on 127.0.0.1 at the port from argv."""
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_PORT
+    """Start the mock on 127.0.0.1 at the port from argv, optionally serving a fixture file."""
+    global FIXTURE
+    args = sys.argv[1:]
+    if "--fixture" in args:
+        at = args.index("--fixture")
+        FIXTURE = args[at + 1]
+        del args[at:at + 2]
+    port = int(args[0]) if args else DEFAULT_PORT
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"mock factory on http://127.0.0.1:{port}/", flush=True)
     try:

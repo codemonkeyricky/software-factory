@@ -159,6 +159,8 @@ a { color: var(--accent); overflow-wrap: anywhere; }
 .ask:first-child { border-top: 0; padding-top: 0; }
 .ask-recommend, .ask-holds { color: var(--muted); }
 .ask-changed { color: var(--needs); font-weight: 700; }
+.ask > button { justify-self: start; }
+#waiting-section > h2 { margin-bottom: 14px; }
 .ask-files { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 10px; }
 .ask-file a { display: grid; gap: 4px; justify-items: start; max-width: 180px; }
 .ask-file img { width: 160px; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 4px; }
@@ -809,7 +811,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     setHidden(p.attempt, unit.attempt <= 1);
     setText(p.attempt, "Attempt " + unit.attempt);
     setFill(p.bar, unit.progress);
-    var reported = Boolean(run && run.total !== null && run.total !== undefined);
+    var reported = Boolean(run && run.total > 0);
     p.bar.classList.toggle("running", Boolean(run) && !reported);
     var note = run && run.note ? " · " + run.note : "";
     var progressText = "";
@@ -821,7 +823,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       progressText = "Waiting for you";
     }
     setText(p.progress, progressText);
-    node._since = unit.state === "working" && unit.started_at ? Date.parse(unit.started_at) : null;
+    node._since = unit.state === "working" && run && run.started ? Date.parse(run.started) : null;
     setText(p.time, node._since ? "running " + duration(now - node._since) : "");
   }
 
@@ -1125,20 +1127,20 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     }
   }
 
-  function barLabel(index) {
-    var hour = (new Date().getHours() - 23 + index + 24) % 24;
-    return String(hour).padStart(2, "0") + ":00";
+  function hourLabel(item) {
+    if (!item || !item.hour) { return ""; }
+    return String(new Date(item.hour).getHours()).padStart(2, "0") + ":00";
   }
 
   function showBar(event) {
-    var index = Array.prototype.indexOf.call(nodes.chart.querySelectorAll(".bar-g"), event.currentTarget);
-    var value = event.currentTarget.__value || 0;
-    setText(nodes.chartValue, barLabel(index) + ": " + value + " done");
+    var group = event.currentTarget;
+    setText(nodes.chartValue, group.__label + ": " + group.__value + " done");
   }
 
   function renderChart() {
-    var values = (data.metrics.done_by_hour || []).slice(-24);
-    while (values.length < 24) { values.unshift(0); }
+    var items = (data.metrics.done_by_hour || []).slice(-24);
+    while (items.length < 24) { items.unshift(null); }
+    var values = items.map(function (item) { return item ? Number(item.done) || 0 : 0; });
     var max = Math.max(1, Math.max.apply(null, values));
     var groups = nodes.chart.querySelectorAll(".bar-g");
     var labels = nodes.chart.querySelectorAll("text");
@@ -1146,13 +1148,15 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     values.forEach(function (value, index) {
       var group = groups[index];
       var rect = group.firstChild;
+      var label = hourLabel(items[index]);
       var height = Math.round((value / max) * 100);
       rect.setAttribute("y", String(120 - height));
       rect.setAttribute("height", String(height));
       group.__value = value;
-      setText(group.lastChild, barLabel(index) + ": " + value + " done");
+      group.__label = label;
+      setText(group.lastChild, label + ": " + value + " done");
       if (index % 6 === 5) {
-        setText(labels[labelIndex], barLabel(index));
+        setText(labels[labelIndex], label);
         labelIndex += 1;
       }
     });
@@ -1163,20 +1167,42 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
   function renderFailures() {
     var list = data.metrics.top_failures || [];
     setHidden(nodes.failuresEmpty, list.length > 0);
-    sync(nodes.failures, list, function (item) { return item.name; }, function () {
+    sync(nodes.failures, list, function (item) { return item.station + "/" + item.check; }, function () {
       return el("li");
     }, function (node, item) {
-      setText(node, item.name + ": " + item.count + " times");
+      setText(node, item.check + " at " + item.station + ": " + item.count + (item.count === 1 ? " time" : " times"));
     });
   }
 
   // ---- decisions ----------------------------------------------------------
 
+  function decisionText(item, ask) {
+    var answer = item.answer;
+    var text;
+    if (answer === "yes") { text = "Approved"; }
+    else if (answer === "change") { text = "Asked for a change"; }
+    else if (answer === "text") { text = "Answered"; }
+    else {
+      var option = ((ask && ask.options) || []).find(function (choice) { return choice.id === answer; });
+      text = option ? option.label : String(answer);
+    }
+    return item.note ? text + ": " + item.note : text;
+  }
+
+  function decisionReplaced(list, item, ask) {
+    var index = list.indexOf(item);
+    var newer = list.slice(0, index).some(function (other) {
+      return other.ask === item.ask && other.rev === item.rev;
+    });
+    return newer || Boolean(ask && ask.rev > item.rev);
+  }
+
   function renderDecisions() {
     var list = data.state.decisions || [];
+    var asks = new Map((data.state.asks || []).map(function (ask) { return [ask.id, ask]; }));
     setText(nodes.decisionCount, list.length);
     setHidden(nodes.decisionsEmpty, list.length > 0);
-    sync(nodes.decisions, list, function (item, index) { return item.id || String(index); }, function () {
+    sync(nodes.decisions, list, function (item) { return String(item.seq); }, function () {
       var item = el("div", "decision");
       item._p = { head: el("div", "decision-head"), title: el("strong"), replaced: el("span", "replaced", "replaced"),
         time: el("span", "small muted"), text: el("p") };
@@ -1184,10 +1210,11 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       item.append(item._p.head, item._p.text);
       return item;
     }, function (node, item) {
-      setText(node._p.title, item.title || item.id || "Decision");
-      setHidden(node._p.replaced, !item.replaced);
+      var ask = asks.get(item.ask);
+      setText(node._p.title, ask ? ask.title : item.ask);
+      setHidden(node._p.replaced, !decisionReplaced(list, item, ask));
       setText(node._p.time, item.ts ? clock(new Date(item.ts)) : "");
-      setText(node._p.text, item.text || item.answer || "");
+      setText(node._p.text, decisionText(item, ask));
     });
   }
 
