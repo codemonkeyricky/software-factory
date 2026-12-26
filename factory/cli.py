@@ -21,6 +21,8 @@ DEFAULT_MAX_RESCUES = 2
 ACTOR_ENV = "FACTORY_ACTOR"
 ACTOR_ORCHESTRATOR = "orchestrator"
 ADD_TYPES = ("goal", "unit")
+ASK_KINDS = ("approve", "choice", "text")
+DEFAULT_PRIORITY = 0
 RESCUE_LIMIT = "rescue limit reached: ask the user"
 CONFIG_KEYS = ("name", "port", "stations", "default_route", "budget", "review",
                "station_stop_after", "git")
@@ -500,20 +502,88 @@ def cmd_check(args, root):
     return 0
 
 
+def _given(args, names):
+    """The --flags among names that were given on the command line."""
+    return [f"--{name.replace('_', '-')}" for name in names
+            if getattr(args, name, None) not in (None, [])]
+
+
+def _add_event(args):
+    """The goal or unit event of the one-line add form; CliError names the first wrong flag."""
+    if args.source == "goal":
+        allowed, required = ("id", "title", "priority"), ("id", "title")
+    else:
+        allowed, required = ("id", "goal", "title", "brief", "route", "needs", "priority"), \
+            ("id", "goal", "title", "brief")
+    names = ("id", "goal", "title", "brief", "route", "needs", "priority")
+    wrong = [flag for flag in _given(args, names) if flag[2:].replace("-", "_") not in allowed]
+    if wrong:
+        raise CliError(f"add {args.source} does not take {' '.join(wrong)}")
+    for name in required:
+        if getattr(args, name) is None:
+            raise CliError(f"add {args.source} needs --{name}")
+    if args.source == "goal":
+        priority = DEFAULT_PRIORITY if args.priority is None else args.priority
+        return {"type": "goal", "id": args.id, "title": args.title, "priority": priority}
+    event = {"type": "unit", "id": args.id, "goal": args.goal, "title": args.title,
+             "brief": args.brief, "needs": list(args.needs or []), "params": {}}
+    if args.route is not None:
+        event["route"] = args.route.split(",")
+    if args.priority is not None:
+        event["priority"] = args.priority
+    return event
+
+
 def cmd_add(args, root):
-    """Append goal and unit events from a file or stdin; any other event refuses the batch."""
-    events = _read_events(args.source)
+    """Append goal and unit events: the one-line forms, a JSON file or stdin; other events refuse."""
+    if args.source in ADD_TYPES:
+        events = [_add_event(args)]
+    elif args.source is None:
+        raise CliError("add needs goal or unit with its flags, a JSON file, or -")
+    else:
+        flags = _given(args, ("id", "goal", "title", "brief", "route", "needs", "priority"))
+        if flags:
+            raise CliError(f"add takes a JSON file or the flags, not both: {' '.join(flags)}")
+        events = _read_events(args.source)
     _only_types(events, ADD_TYPES, "add")
     written = _append(root, events)
     print(f"added {written} event(s)")
     return 0
 
 
+def _ask_event(args):
+    """The ask event of the one-line ask form; CliError names the first missing or wrong flag."""
+    for name in ("id", "title", "question", "kind"):
+        if getattr(args, name) is None:
+            raise CliError(f"ask needs --{name}, or a JSON file or - instead")
+    if args.kind not in ASK_KINDS:
+        raise CliError(f"--kind must be approve, choice or text, not {args.kind!r}")
+    options = []
+    for item in args.options or []:
+        option_id, sep, label = item.partition("=")
+        if not sep or not option_id:
+            raise CliError(f"--option must be id=label, not {item!r}")
+        options.append({"id": option_id, "label": label})
+    event = {"type": "ask", "id": args.id, "title": args.title, "question": args.question,
+             "kind": args.kind, "options": options, "files": list(args.files or []),
+             "unit": args.unit}
+    if args.recommend is not None:
+        event["recommend"] = args.recommend
+    return event
+
+
 def cmd_ask(args, root):
-    """Open asks from a file or stdin; any other event refuses the batch."""
-    events = _read_events(args.source)
-    for event in events:
-        event.setdefault("type", "ask")
+    """Open asks: the one-line form, a JSON file or stdin; any other event refuses the batch."""
+    if args.source is None:
+        events = [_ask_event(args)]
+    else:
+        flags = _given(args, ("id", "title", "question", "kind", "options", "recommend",
+                              "unit", "files"))
+        if flags:
+            raise CliError(f"ask takes a JSON file or the flags, not both: {' '.join(flags)}")
+        events = _read_events(args.source)
+        for event in events:
+            event.setdefault("type", "ask")
     _only_types(events, ("ask",), "ask")
     written = _append(root, events)
     print(f"opened {written} ask(s)")
@@ -595,11 +665,18 @@ COMMANDS = {
 }
 
 
+class _Parser(argparse.ArgumentParser):
+    """A usage error is one CliError line, not argparse's usage block."""
+
+    def error(self, message):
+        raise CliError(message)
+
+
 def build_parser():
     """The argument parser; --root works before or after the command."""
-    common = argparse.ArgumentParser(add_help=False)
+    common = _Parser(add_help=False)
     common.add_argument("--root", default=argparse.SUPPRESS, help="factory folder")
-    parser = argparse.ArgumentParser(prog="factory")
+    parser = _Parser(prog="factory")
     parser.add_argument("--root", default=None, help="factory folder")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -621,9 +698,26 @@ def build_parser():
     status.add_argument("--json", action="store_true")
     add("next")
     add("check")
-    for name in ("add", "ask"):
-        cmd = add(name)
-        cmd.add_argument("source", help="JSON file, or - for stdin")
+    ask_cmd = add("ask", help="open an ask: a JSON file, -, or the one-line flags")
+    ask_cmd.add_argument("source", nargs="?", default=None, help="JSON file, or - for stdin")
+    ask_cmd.add_argument("--id")
+    ask_cmd.add_argument("--title")
+    ask_cmd.add_argument("--question")
+    ask_cmd.add_argument("--kind", help="approve, choice or text")
+    ask_cmd.add_argument("--option", dest="options", action="append", metavar="ID=LABEL")
+    ask_cmd.add_argument("--recommend")
+    ask_cmd.add_argument("--unit")
+    ask_cmd.add_argument("--file", dest="files", action="append", metavar="PATH")
+    add_cmd = add("add", help="add goal or unit events: a JSON file, -, or goal/unit with flags")
+    add_cmd.add_argument("source", nargs="?", default=None,
+                         help="JSON file, - for stdin, or goal or unit")
+    add_cmd.add_argument("--id")
+    add_cmd.add_argument("--goal")
+    add_cmd.add_argument("--title")
+    add_cmd.add_argument("--brief")
+    add_cmd.add_argument("--route", help="comma-separated stations")
+    add_cmd.add_argument("--need", dest="needs", action="append", metavar="unit:ID|ask:ID")
+    add_cmd.add_argument("--priority", type=int, default=None)
     retry = add("retry")
     retry.add_argument("unit")
     retry.add_argument("--note", required=True)
@@ -647,8 +741,8 @@ def build_parser():
 
 def main(argv=None):
     """Run one command; return the exit code."""
-    args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
+        args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
         if args.command == "init":
             return cmd_init(args)
         root = resolve_root(args.root)

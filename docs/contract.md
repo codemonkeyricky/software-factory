@@ -42,7 +42,7 @@ Every module follows this file exactly. Change it here first, then in the code.
 
 **HTTP:** `GET /` page. `GET /api/state` returns `{"state","metrics","config","can_answer","conveyor_alive"}`. `GET /files/<ask>/<name>` serves only files an ask names. `POST /api/answer {"ask","rev","answer","note"}` returns 200, or 400 `{"error"}`. Host and Origin are checked; body limit 16 kB.
 
-**CLI:** `init PATH`, `run [--once|--until-idle]`, `serve`, `status [--json]`, `next`, `add FILE.json`, `retry`, `drop`, `ask`, `close`, `pause`, `resume`, `wait`, `check`, `kaizen`. It refuses `answer` events.
+**CLI:** `init PATH`, `run [--once|--until-idle]`, `serve`, `status [--json]`, `next`, `add FILE.json` or `add -` or the one-line `add goal|unit` forms, `retry`, `drop`, `ask FILE.json` or `ask -` or the one-line `ask` form, `close`, `pause`, `resume`, `wait`, `check`, `kaizen`. It refuses `answer` events.
 
 ## Details
 
@@ -89,6 +89,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 **Orchestrator review**
 - Due when the ledger changed since the last `review` and one of these holds: a unit became `stopped`, a `text` ask was answered, a station was paused by the conveyor, no unit is ready or working while units are left, or `every_s` has passed. Each stop (unit id with its `stopped_seq`), each answered `text` ask (id with its revision) and each station pause counts once, so a unit that stops again after a retry gets a new review. The last review time comes from the ledger after a restart.
 - Never two at once, never when the day budget is used up, and never less than 60 s after the last one.
+- A review that is due but still inside the 60 s gap is not idle: `run --until-idle` waits for the gap, runs the review, then decides. With no review configured or the day cap reached, it ends as before.
 - It is a child process with `FACTORY_ACTOR=orchestrator`. After `max_rescues` rescues of a unit, a retry by the orchestrator is refused and the orchestrator must ask the user.
 
 **Agents**
@@ -125,6 +126,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 
 **Launcher, actor, add and merge rules**
 - `add` takes only `goal` and `unit` events; any other type refuses the batch.
+- One-line forms (one shell argument per flag, no heredoc needed): `add goal --id ID --title T [--priority N]`; `add unit --id ID --goal G --title T --brief B [--route a,b,c] [--need unit:x ...] [--priority N]`; `ask --id ID --title T --question Q --kind approve|choice|text [--option id=label ...] [--recommend id] [--unit ID] [--file PATH ...]`. Priority defaults to 0. The same validation as the file forms applies. A flag the form does not take, a missing required flag or a bad value is one line on stderr with exit 1. `goal` and `unit` are reserved words for `add`: a file of that name is given as `./goal`.
 - `init` writes a `bin/factory` launcher that runs the install this project was made with.
 - `FACTORY_ACTOR=orchestrator` makes the CLI write `by: orchestrator`; a retry by the orchestrator is refused at `review.max_rescues`. Any other actor value is an error.
 - Merge checks run on a detached head, and the integration branch moves only after they pass; a failed merge leaves the branch where it was.

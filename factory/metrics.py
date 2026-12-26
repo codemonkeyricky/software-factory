@@ -13,6 +13,7 @@ DAY = timedelta(hours=24)
 WEEK = timedelta(days=7)
 EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
 UNIT_PREFIX = "unit:"
+ASK_PREFIX = "ask:"
 
 
 def _when(text):
@@ -187,7 +188,11 @@ def _eta(left, done_count, config, cycles, runs, now):
         return None, "not enough data yet"
     wait = _waiting(left)
     if len(wait) == len(left):
-        return None, "waiting for you"
+        # a unit at a human station, or one waiting_on an unanswered ask ("ask:<id>"), holds an ask
+        held_by_ask = any(u.get("state") == "needs_human"
+                          or any(w.startswith(ASK_PREFIX) for w in u.get("waiting_on", []))
+                          for u in left)
+        return None, "waiting for you" if held_by_ask else "stopped units need a decision"
     if not _passed_since(runs, now - DAY):
         return None, "no recent progress"
     filled = _filled_cycles(cycles, config)

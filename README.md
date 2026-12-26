@@ -26,6 +26,8 @@ bin/factory --root ~/work/my-line check
 
 `bin/factory` in a project is a small launcher. It runs the `bin/factory` of the install that made the project, with the project as the factory root. The install path is written into the launcher at `init`. Set `FACTORY_HOME` to a different install folder to use that one instead. If the install is gone, the launcher prints one line that names the missing folder and exits 1. Its `FACTORY_ROOT` default is the project; `--root` still wins.
 
+The orchestrator adds and asks with one-line forms, so its permission can stay `bin/factory:*`: `bin/factory add goal --id ID --title T [--priority N]`, `bin/factory add unit --id ID --goal G --title T --brief B [--route a,b,c] [--need unit:x] [--priority N]`, and `bin/factory ask --id ID --title T --question Q --kind approve|choice|text [--option id=label] [--recommend id] [--unit ID] [--file PATH]`. The file forms `add FILE.json` / `add -` and `ask FILE.json` / `ask -` still work.
+
 `--root` may be left out when you are inside the folder that holds `factory.json`. `up` refuses to start when `check` finds a problem. `check` also reports a missing `bin/factory` when `review` is set, because the orchestrator runs through it. A project made before `bin/factory` existed needs a copy of one from a new `init`.
 
 `FACTORY_ACTOR` sets who writes the events of a command. The orchestrator's review sets it to `orchestrator`; unset means `cli`; any other value is an error. The orchestrator may retry a unit only `review.max_rescues` times (2 by default) without a person's retry in between. After that its retry is refused with `rescue limit reached: ask the user`. A retry by a person resets the count.

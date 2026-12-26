@@ -190,6 +190,14 @@ CASES = [
                  id="cli-writes-progress"),
     pytest.param([BASE], ("conveyor", [goal("g2\n")]), "bad format",
                  id="id-ends-in-newline"),
+    pytest.param([BASE], ("conveyor", [unit("u2\n")]), "bad format",
+                 id="unit-id-ends-in-newline"),
+    pytest.param([BASE], ("cli", [ask_event("q2\n")]), "bad format",
+                 id="ask-id-ends-in-newline"),
+    pytest.param([BASE], ("conveyor", [unit("u3", needs=["unit:g1\n"])]), "bad format",
+                 id="need-id-ends-in-newline"),
+    pytest.param([BASE], ("conveyor", [unit("u4", route=["build\n"])]), "bad format",
+                 id="route-id-ends-in-newline"),
 ]
 
 
@@ -510,3 +518,11 @@ def test_failed_write_cuts_the_batch_back_to_its_old_length(root, monkeypatch):
     monkeypatch.undo()
     assert ledger_bytes(root) == before
     assert ledger.load(root)["error"] is None
+
+
+@pytest.mark.parametrize("value", ["g\n", "g\nx", "\ng"])
+def test_id_rule_refuses_a_newline_anywhere_the_schema_checks_ids(value):
+    # ledger matching uses fullmatch, so the schema's ^...$ pattern cannot pass "g\n"
+    schema = ledger._schema()
+    assert ledger._problem(value, {"$ref": "#/$defs/id"}, schema, "id") == "id has a bad format"
+    assert ledger._problem("g", {"$ref": "#/$defs/id"}, schema, "id") is None

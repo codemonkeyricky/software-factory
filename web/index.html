@@ -766,12 +766,22 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     if (card.kind === "approve") { refreshPick(card); }
   }
 
+  function emptyWaitingText(units) {
+    var stopped = units.filter(function (unit) { return unit.state === "stopped"; }).length;
+    var moving = units.some(function (unit) { return unit.state === "ready" || unit.state === "working"; });
+    var text = stopped
+      ? "No questions for you. " + stopped + (stopped === 1 ? " stopped unit needs" : " stopped units need") + " a decision, see below."
+      : "Nothing is waiting for you.";
+    return moving ? text + " The line goes on." : text;
+  }
+
   function renderWaiting() {
     if (!data) { return; }
     var list = data.state.asks.filter(function (ask) { return ask.state !== "closed"; });
     var open = list.filter(function (ask) { return ask.state === "open"; }).length;
     setText(nodes.waitingCount, open);
     setHidden(nodes.waitingEmpty, list.length > 0);
+    setText(nodes.waitingEmpty, emptyWaitingText(data.state.units));
     sync(nodes.waitingList, list, function (ask) { return ask.id; }, makeAskCard, function (node, ask) {
       updateAskCard(node, ask);
     });

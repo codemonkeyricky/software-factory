@@ -647,3 +647,37 @@ def test_failure_of_a_step_started_before_resume_does_not_count_toward_line_stop
     line.jobs["r1"] = job
     line._finish(job, {"result": "fail", "checks": [], "cost_usd": 0.0, "note": "x"})
     assert "bad" not in line.streak
+
+
+def test_until_idle_is_not_idle_while_a_review_waits_for_the_gap(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"])
+    line = conveyor.Conveyor(root)
+    line.review_cfg = {"every_s": 1200, "command": ["unused"]}
+    monkeypatch.setattr(line, "_work_review", lambda job, command: None)
+    line.last_review_seq = 4
+    line.last_review_at = time.time()  # a review ran just now
+    stopped = {"seq": 9, "cost_today": 0.0, "asks": [], "reviews": [],
+               "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
+    assert line._review(stopped) is False  # the stop is due, but the 60 s gap holds it
+    assert line.review_waiting is True
+    assert line._quiet(False) is False  # so the line is not idle yet
+    line.last_review_at = time.time() - 61  # the gap has passed
+    assert line._review(stopped) is True
+    assert line.review_waiting is False
+
+
+def test_no_review_or_day_cap_lets_until_idle_end(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"],
+                     budget={"run_usd": 1, "day_usd": 1})
+    line = conveyor.Conveyor(root)
+    line.review_cfg = {"every_s": 1200, "command": ["unused"]}
+    monkeypatch.setattr(line, "_work_review", lambda job, command: None)
+    line.last_review_seq = 4
+    line.last_review_at = time.time()
+    capped = {"seq": 9, "cost_today": 1.0, "asks": [], "reviews": [],
+              "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
+    assert line._review(capped) is False  # the day cap is reached
+    assert line.review_waiting is False and line._quiet(False) is True
+    line.review_cfg = {}  # no review configured
+    assert line._review(capped) is False
+    assert line.review_waiting is False and line._quiet(False) is True

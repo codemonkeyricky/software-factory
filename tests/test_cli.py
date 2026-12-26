@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -232,3 +233,88 @@ def test_ask_refuses_a_batch_with_a_goal(tmp_path):
     code, _, err = _run_cli("--root", root, "ask", batch)
     assert code == 1 and "ask takes ask events" in err
     assert ledger.load(root)["seq"] == before
+
+
+def test_ask_one_line_form_opens_a_choice_ask(tmp_path):
+    root = _small_root(tmp_path)
+    code, out, _ = _run_cli("--root", root, "ask", "--id", "units", "--title", "Units",
+                            "--question", "Metric or imperial?", "--kind", "choice",
+                            "--option", "metric=Metric", "--option", "imperial=Imperial",
+                            "--recommend", "metric", "--unit", "u", "--file", "notes.md")
+    assert code == 0 and out.strip() == "opened 1 ask(s)"
+    ask = next(a for a in ledger.load(root)["asks"] if a["id"] == "units")
+    assert ask["state"] == "open" and ask["unit"] == "u" and ask["recommend"] == "metric"
+    assert ask["options"] == [{"id": "metric", "label": "Metric"},
+                              {"id": "imperial", "label": "Imperial"}]
+    assert ask["files"] == ["notes.md"]
+
+
+def test_ask_one_line_form_names_the_missing_flag_in_one_line(tmp_path):
+    root = _small_root(tmp_path)
+    before = ledger.load(root)["seq"]
+    code, _, err = _run_cli("--root", root, "ask", "--id", "q1", "--title", "T", "--question", "Q")
+    assert code == 1
+    assert err == "factory: ask needs --kind, or a JSON file or - instead\n"
+    assert ledger.load(root)["seq"] == before
+
+
+def test_ask_one_line_form_rejects_a_bad_kind_or_option_in_one_line(tmp_path):
+    root = _small_root(tmp_path)
+    code, _, err = _run_cli("--root", root, "ask", "--id", "q1", "--title", "T",
+                            "--question", "Q", "--kind", "maybe")
+    assert code == 1 and "--kind must be approve, choice or text" in err
+    assert err.count("\n") == 1
+    code, _, err = _run_cli("--root", root, "ask", "--id", "q1", "--title", "T",
+                            "--question", "Q", "--kind", "choice", "--option", "metric")
+    assert code == 1 and "--option must be id=label" in err
+    assert err.count("\n") == 1
+
+
+def test_ask_flags_and_a_file_together_are_refused(tmp_path):
+    root = _small_root(tmp_path)
+    batch = _write_json(tmp_path / "asks.json", [
+        {"id": "q", "title": "T", "question": "Q", "kind": "approve"}])
+    code, _, err = _run_cli("--root", root, "ask", batch, "--id", "x")
+    assert code == 1 and "not both" in err
+
+
+def test_add_one_line_goal_and_unit(tmp_path):
+    root = _small_root(tmp_path)
+    assert _run_cli("--root", root, "add", "goal", "--id", "h", "--title", "Hub")[0] == 0
+    code, out, _ = _run_cli("--root", root, "add", "unit", "--id", "x", "--goal", "h",
+                            "--title", "X", "--brief", "Do X.", "--route", "build",
+                            "--need", "unit:u", "--priority", "3")
+    assert code == 0 and out.strip() == "added 1 event(s)"
+    state = ledger.load(root)
+    assert {g["id"]: g["priority"] for g in state["goals"]}["h"] == 0
+    unit_x = next(u for u in state["units"] if u["id"] == "x")
+    assert unit_x["route"] == ["build"] and unit_x["needs"] == ["unit:u"]
+    assert unit_x["priority"] == 3
+
+
+def test_add_one_line_refuses_wrong_or_missing_flags_in_one_line(tmp_path):
+    root = _small_root(tmp_path)
+    before = ledger.load(root)["seq"]
+    code, _, err = _run_cli("--root", root, "add", "goal", "--id", "h", "--title", "H",
+                            "--brief", "b")
+    assert code == 1 and err == "factory: add goal does not take --brief\n"
+    code, _, err = _run_cli("--root", root, "add", "unit", "--id", "x", "--goal", "g",
+                            "--title", "X")
+    assert code == 1 and err == "factory: add unit needs --brief\n"
+    code, _, err = _run_cli("--root", root, "add", "unit", "--id", "x", "--bogus")
+    assert code == 1 and err.count("\n") == 1
+    code, _, err = _run_cli("--root", root, "add", "goal", "--id", "h", "--title", "H",
+                            "--priority", "soon")
+    assert code == 1 and err.count("\n") == 1
+    assert ledger.load(root)["seq"] == before
+
+
+def test_orchestrator_prompt_uses_only_one_line_commands():
+    text = (Path(__file__).resolve().parents[1] / "agents" / "orchestrator.md").read_text(
+        encoding="utf-8")
+    commands = re.findall(r"`(bin/factory [^`]*)`", text)
+    assert len(commands) >= 10
+    known = {"status", "next", "retry", "drop", "add", "ask", "close", "pause", "resume", "kaizen"}
+    for command in commands:
+        assert "\n" not in command and not any(bad in command for bad in ("<<", "|", "&&", ";"))
+        assert " cd " not in f" {command} " and command.split()[1] in known, command

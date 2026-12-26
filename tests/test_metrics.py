@@ -200,10 +200,11 @@ def test_eta_waiting_for_you_when_every_left_unit_waits():
     assert result["eta_reason"] == "waiting for you"
 
 
-def test_eta_waiting_for_you_when_stopped():
+def test_eta_stopped_unit_needs_a_decision_not_a_question():
+    # a stopped unit holds no open ask, so the finish line must not say "waiting for you"
     units = done_units() + [unit("s1", state="stopped")]
     result = metrics.compute({"units": units, "runs": base_state()["runs"]}, CONFIG, NOW)
-    assert result["eta_reason"] == "waiting for you"
+    assert result["eta_reason"] == "stopped units need a decision"
 
 
 def test_eta_leaves_out_units_that_wait_for_you():
@@ -369,3 +370,13 @@ def test_eta_waiting_for_you_on_settled_demo_from_real_ledger(tmp_path):
     assert result["left"] == 4 and result["done"] == 8
     assert result["eta"] is None
     assert result["eta_reason"] == "waiting for you"
+
+
+def test_eta_stopped_units_need_a_decision_when_no_ask_holds_them():
+    units = done_units() + [
+        unit("s1", state="stopped"),
+        unit("b1", state="blocked", waiting_on=("unit:s1",)),
+    ]
+    result = metrics.compute({"units": units, "runs": base_state()["runs"]}, CONFIG, NOW)
+    assert result["eta"] is None
+    assert result["eta_reason"] == "stopped units need a decision"

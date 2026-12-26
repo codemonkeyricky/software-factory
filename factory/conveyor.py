@@ -137,6 +137,7 @@ class Conveyor:
         self.seen_stopped = set()
         self.seen_text = set()
         self.paused_now = False
+        self.review_waiting = False  # a review is due but the 60 s gap has not passed yet
         self.last_review_at = None
         self.last_review_seq = 0
         self.started_at = time.time()
@@ -206,7 +207,8 @@ class Conveyor:
 
     def _quiet(self, started):
         """True when nothing started, ran, waited to be written, or is due for review."""
-        return not started and not self.jobs and not self.pending and self.review_job is None
+        return (not started and not self.jobs and not self.pending and self.review_job is None
+                and not self.review_waiting)
 
     def _drain(self):
         """Wait for the steps and review that this run started, writing their ends."""
@@ -625,6 +627,7 @@ class Conveyor:
     def _review(self, state):
         """Start the orchestrator review when one is due; True when it started."""
         cfg = self.review_cfg
+        self.review_waiting = False
         if self.review_job is not None or not cfg.get("command"):
             return False
         if self.last_review_seq == 0 and state["reviews"]:
@@ -637,8 +640,6 @@ class Conveyor:
         if state["seq"] <= self.last_review_seq:
             return False
         now = time.time()
-        if self.last_review_at is not None and now - self.last_review_at < REVIEW_GAP_S:
-            return False
         stopped = {(u["id"], u["stopped_seq"]) for u in state["units"] if u["state"] == "stopped"}
         texts = {(a["id"], a["rev"]) for a in state["asks"]
                  if a["kind"] == "text" and a["state"] in ("answered", "closed")}
@@ -649,6 +650,9 @@ class Conveyor:
         due = (bool(stopped - self.seen_stopped) or bool(texts - self.seen_text)
                or self.paused_now or idle or now - since >= cfg.get("every_s", DEFAULT_EVERY_S))
         if not due:
+            return False
+        if self.last_review_at is not None and now - self.last_review_at < REVIEW_GAP_S:
+            self.review_waiting = True  # the line is not idle: the review runs when the gap has passed
             return False
         self.seen_stopped, self.seen_text, self.paused_now = stopped, texts, False
         self.last_review_at = now
