@@ -290,3 +290,29 @@ def test_run_checks_reports_each_check_process(tmp_path):
     assert [r["ok"] for r in results] == [True, True]
     assert len(seen) == 2
     assert all(pid > 0 and start for pid, start in seen)
+
+
+def test_checks_cut_off_by_the_deadline_each_get_a_result(tmp_path):
+    checks = [{"name": "a", "command": [sys.executable, "-c", "pass"]},
+              {"name": "b", "command": [sys.executable, "-c", "import time; time.sleep(5)"]},
+              {"name": "c", "command": [sys.executable, "-c", "pass"]}]
+    results = runner.run_checks(checks, tmp_path, tmp_path, "u", str(tmp_path / "check.log"),
+                                deadline=time.monotonic() + 1)
+    assert [r["name"] for r in results] == ["a", "b", "c"]
+    assert [r["ok"] for r in results] == [True, False, False]
+    assert "timed out" in results[1]["tail"]
+    assert results[2]["tail"] == "not run: out of time"
+
+
+def test_halt_stops_a_check_before_it_starts(tmp_path):
+    marker = tmp_path / "second"
+    checks = [{"name": "a", "command": [sys.executable, "-c", "pass"]},
+              {"name": "b", "command": [sys.executable, "-c",
+                                        f"open({str(marker)!r}, 'w').close()"]}]
+    answers = iter([False, True])
+    results = runner.run_checks(checks, tmp_path, tmp_path, "u", str(tmp_path / "check.log"),
+                                halt=lambda: next(answers))
+    assert [r["ok"] for r in results] == [True, False]
+    assert results[1]["tail"] == runner.NOT_RUN_STOPPED
+    assert runner.stopped_checks(results)
+    assert not marker.exists()

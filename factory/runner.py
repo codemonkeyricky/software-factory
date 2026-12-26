@@ -14,10 +14,19 @@ NAME_CHARS = 300  # the ledger's limit for a check name
 PROGRESS_EVERY_S = 2.0
 KILL_GRACE_S = 5.0
 PROGRESS_RE = re.compile(r"FACTORY-PROGRESS ([0-9]+)/([0-9]+)(?: (.*))?$")
+NOT_RUN_OUT_OF_TIME = "not run: out of time"  # the tail of a check cut off by the deadline
+NOT_RUN_STOPPED = "not run: conveyor stopped"  # the tail of a check that halt() stopped
+TIMED_OUT = "timed out"
+STOPPED_NOTE = "conveyor stopped"
 
 
-def run_step(root, config, unit, station, run, on_progress, worktree=None, on_start=None):
-    """Run one station for one unit and return {"result","checks","cost_usd","note"}."""
+def run_step(root, config, unit, station, run, on_progress, worktree=None, on_start=None,
+             halt=None):
+    """Run one station for one unit and return {"result","checks","cost_usd","note"}.
+
+    halt() is checked before each process starts; once it is true nothing new starts
+    and the step is lost.
+    """
     root = os.fspath(root)
     cwd = root if worktree is None else os.fspath(worktree)
     spec = config.get("stations", {}).get(station)
@@ -57,6 +66,8 @@ def run_step(root, config, unit, station, run, on_progress, worktree=None, on_st
             stdout_lines.append(line)
 
     cost, agent_text, is_error = 0.0, None, False
+    if halt is not None and halt():
+        return _result("lost", note=STOPPED_NOTE)
     if command:
         stdin_text = _read_text(prompt_file) if agent else None
         out = _run_process(_subst(command, values), cwd, env, deadline, log_path,
@@ -73,21 +84,30 @@ def run_step(root, config, unit, station, run, on_progress, worktree=None, on_st
         if out["rc"] != 0:
             return _result("fail", note=_exit_note(out), cost=cost)
     checks, checks_timed_out = _run_check_list(
-        spec.get("checks") or [], cwd, root, unit_id, log_path, deadline, env, report)
+        spec.get("checks") or [], cwd, root, unit_id, log_path, deadline, env, report, halt)
+    if _stopped(checks):
+        return _result("lost", note=STOPPED_NOTE, checks=checks, cost=cost)
     return _verdict(checks, checks_timed_out, is_error, _blocked_line(agent_text), cost)
 
 
-def run_checks(checks, cwd, root, unit_id, log_path, deadline=None, env=None, on_start=None):
-    """Run checks in order, all of them unless the deadline passes, and return their results.
+def run_checks(checks, cwd, root, unit_id, log_path, deadline=None, env=None, on_start=None,
+               halt=None):
+    """Run checks in order and return one result per check.
 
-    on_start(pid, pid_start) is called for each check process as it starts.
+    A check that is cut off or never started (deadline passed, or halt() true) has ok false
+    and a tail saying why. on_start(pid, pid_start) is called for each check process as it starts.
     """
     root = os.fspath(root)
     if env is None:
         env = _child_env(root, unit_id, {})
     results, _timed_out = _run_check_list(
-        checks, os.fspath(cwd), root, unit_id, log_path, deadline, env, _report(on_start))
+        checks, os.fspath(cwd), root, unit_id, log_path, deadline, env, _report(on_start), halt)
     return results
+
+
+def stopped_checks(checks):
+    """True when some check did not run because the conveyor was stopping."""
+    return _stopped(checks)
 
 
 def kill_group(pid, pid_start):
@@ -201,26 +221,45 @@ def _report(on_start):
     return call
 
 
-def _run_check_list(checks, cwd, root, unit_id, log_path, deadline, env, on_start):
-    """Run checks in order; stop early only on timeout. Returns (results, timed_out)."""
+def _run_check_list(checks, cwd, root, unit_id, log_path, deadline, env, on_start, halt=None):
+    """Run checks in order and return (results, timed_out): one result per check.
+
+    Once a check cannot run (the deadline passed, or halt() is true) or is cut off by the
+    deadline, the rest are recorded as not run, each with ok false and a tail saying why.
+    """
     results = []
     values = {"unit": unit_id, "root": root, "worktree": cwd}
+    cut = None
     for check in checks:
-        if deadline is not None and time.monotonic() >= deadline:
-            return results, True
         name = check.get("name", "")
+        if cut is None:
+            if halt is not None and halt():
+                cut = NOT_RUN_STOPPED
+            elif deadline is not None and time.monotonic() >= deadline:
+                cut = NOT_RUN_OUT_OF_TIME
+        if cut is not None:
+            results.append({"name": name, "ok": False, "exit": None, "seconds": 0.0, "tail": cut})
+            continue
         argv = _subst(check.get("command") or [], values)
         out = _run_process(argv, cwd, env, deadline, log_path, f"check {name}", None, on_start)
+        tail = out["tail"]
+        if out["timed_out"]:
+            tail = f"{tail}\n{TIMED_OUT}"
+            cut = NOT_RUN_OUT_OF_TIME
         results.append({
             "name": name,
             "ok": out["rc"] == 0,
             "exit": out["rc"],
             "seconds": round(out["seconds"], 3),
-            "tail": out["tail"][-TAIL_CHARS:],
+            "tail": tail[-TAIL_CHARS:],
         })
-        if out["timed_out"]:
-            return results, True
-    return results, False
+    timed_out = cut == NOT_RUN_OUT_OF_TIME
+    return results, timed_out
+
+
+def _stopped(checks):
+    """True when a check result says it did not run because the conveyor was stopping."""
+    return any(check.get("tail") == NOT_RUN_STOPPED for check in checks)
 
 
 def _run_process(argv, cwd, env, deadline, log_path, label, on_line, on_start, stdin_text=None):

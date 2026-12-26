@@ -1,5 +1,6 @@
 """Tests for the conveyor and the factory command line. Scripts only, no network, no model."""
 
+import fcntl
 import http.client
 import io
 import json
@@ -559,12 +560,13 @@ def test_review_gap_uses_the_last_review_time_from_the_ledger(tmp_path, monkeypa
     line.review_cfg = {"every_s": 1200, "command": ["unused"]}
     monkeypatch.setattr(line, "_work_review", lambda job, command: None)
     restarted = {"seq": 4, "cost_today": 0.0, "asks": [], "units": [],
-                 "reviews": [{"seq": 4, "ts": now}]}
-    assert line._review(restarted) is False  # remembers the review it wrote before the restart
-    assert line.last_review_at is not None
-    later = {"seq": 9, "reviews": [{"seq": 4, "ts": now}], "cost_today": 0.0, "asks": [],
-             "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
+                 "reviews": [{"seq": 4, "ts": now, "seq_seen": 3}]}
+    assert line._review(restarted) is False  # the review it wrote before the restart is the last one
+    assert line.review_waiting is False
+    later = {"seq": 9, "reviews": [{"seq": 4, "ts": now, "seq_seen": 3}], "cost_today": 0.0,
+             "asks": [], "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
     assert line._review(later) is False  # inside the 60 s gap
+    assert line.review_waiting is True
 
 
 def test_merge_checks_get_a_deadline_and_report_each_process(tmp_path, monkeypatch):
@@ -576,7 +578,8 @@ def test_merge_checks_get_a_deadline_and_report_each_process(tmp_path, monkeypat
         seen["result"] = run_checks(checks, "cwd")
         return {"ok": True, "checks": seen["result"], "note": ""}
 
-    def fake_run_checks(items, cwd, root_arg, unit, log, deadline=None, on_start=None, env=None):
+    def fake_run_checks(items, cwd, root_arg, unit, log, deadline=None, on_start=None, env=None,
+                        halt=None):
         seen["deadline"] = deadline
         seen["on_start"] = on_start
         return [{"name": "g", "ok": True}]
@@ -656,14 +659,13 @@ def test_until_idle_is_not_idle_while_a_review_waits_for_the_gap(tmp_path, monke
     line = conveyor.Conveyor(root)
     line.review_cfg = {"every_s": 1200, "command": ["unused"]}
     monkeypatch.setattr(line, "_work_review", lambda job, command: None)
-    line.last_review_seq = 4
-    line.last_review_at = time.time()  # a review ran just now
-    stopped = {"seq": 9, "cost_today": 0.0, "asks": [], "reviews": [],
+    stopped = {"seq": 9, "cost_today": 0.0, "asks": [], "stations": {},
+               "reviews": [{"seq": 4, "ts": _stamp(time.time()), "seq_seen": 4}],
                "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
     assert line._review(stopped) is False  # the stop is due, but the 60 s gap holds it
     assert line.review_waiting is True
     assert line._quiet(False) is False  # so the line is not idle yet
-    line.last_review_at = time.time() - 61  # the gap has passed
+    stopped["reviews"][0]["ts"] = _stamp(time.time() - 61)  # the gap has passed
     assert line._review(stopped) is True
     assert line.review_waiting is False
 
@@ -674,9 +676,8 @@ def test_no_review_or_day_cap_lets_until_idle_end(tmp_path, monkeypatch):
     line = conveyor.Conveyor(root)
     line.review_cfg = {"every_s": 1200, "command": ["unused"]}
     monkeypatch.setattr(line, "_work_review", lambda job, command: None)
-    line.last_review_seq = 4
-    line.last_review_at = time.time()
-    capped = {"seq": 9, "cost_today": 1.0, "asks": [], "reviews": [],
+    capped = {"seq": 9, "cost_today": 1.0, "asks": [], "stations": {},
+              "reviews": [{"seq": 4, "ts": _stamp(time.time()), "seq_seen": 4}],
               "units": [{"id": "a", "state": "stopped", "stopped_seq": 7}]}
     assert line._review(capped) is False  # the day cap is reached
     assert line.review_waiting is False and line._quiet(False) is True
@@ -811,3 +812,177 @@ def test_user_answer_gives_a_stopped_unit_its_rescues_back(tmp_path, monkeypatch
     assert _cli("--root", root, "retry", "u", "--note", "use metric")[0] == 0
     assert unit_of(root, "u")["rescues"] == 1
 
+
+
+def _stamp(epoch):
+    """A ledger time for an epoch second, as the ledger writes it."""
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _mark(name, sleep_s=0):
+    """An argv that sleeps, then creates the file name in the factory root."""
+    return py(f"import os, pathlib, time\ntime.sleep({sleep_s})\n"
+              f"pathlib.Path(os.environ['FACTORY_ROOT'], '{name}').touch()\n")
+
+
+def _merge_root(tmp_path, checks, timeout_s=10):
+    """A git factory whose only station is a merge with these checks, and one unit a."""
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {"merge": {"kind": "script", "builtin": "merge", "timeout_s": timeout_s,
+                          "retries": 0, "checks": checks}}
+    root = make_root(tmp_path, stations, ["merge"], git={"base": "main", "integration": "integration"})
+    git(root_path, "add", "factory.json", "agents")
+    git(root_path, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm",
+        "config")
+    add_unit(root, "a", ["merge"])
+    return root
+
+
+REVIEW_HOLD = (
+    "import os, pathlib, sys, time\n"
+    "root = pathlib.Path(os.environ['FACTORY_ROOT'])\n"
+    "sys.stdin.read()\n"
+    "with open(root / 'reviews.txt', 'a') as fh:\n"
+    "    fh.write('run\\n')\n"
+    "for _ in range(400):\n"
+    "    if not (root / 'hold').exists():\n"
+    "        break\n"
+    "    time.sleep(0.05)\n"
+    "print('REVIEW: held')\n"
+)
+REVIEW_WRITES = py(
+    "import os, sys\n"
+    f"sys.path.insert(0, {str(REPO)!r})\n"
+    "from factory import ledger\n"
+    "sys.stdin.read()\n"
+    "ledger.append(os.environ['FACTORY_ROOT'], [{'type': 'goal', 'id': 'g' + os.urandom(3).hex(),"
+    " 'title': 'Note', 'priority': 0}], by='orchestrator')\n"
+    "print('REVIEW: wrote')\n")
+
+
+def test_merge_deadline_starts_with_the_checks_not_the_wait_for_the_lock(tmp_path):
+    root = _merge_root(tmp_path, [{"name": "first", "command": _mark("first.done")},
+                                  {"name": "second", "command": _mark("second.done")}], timeout_s=1)
+    Path(root, "run").mkdir(exist_ok=True)
+    holder = open(Path(root, "run", "merge.lock"), "a")
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    line, thread = run_in_thread(root)
+    try:
+        time.sleep(2.5)  # the merge waits for the lock for longer than its timeout_s
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        assert wait_for(lambda: unit_of(root, "a")["state"] == "done", 20)
+    finally:
+        line.stopping = True
+        thread.join(10)
+        holder.close()
+    assert Path(root, "first.done").exists() and Path(root, "second.done").exists()
+
+
+def test_deadline_between_two_checks_gives_each_check_a_result_and_fails(tmp_path):
+    checks = [{"name": "first", "command": _mark("first.done", 0.4)},
+              {"name": "second", "command": py("import time\ntime.sleep(5)\n")},
+              {"name": "third", "command": _mark("third.done")}]
+    root = _merge_root(tmp_path, checks, timeout_s=1)
+    run_idle(root)
+    end = of_type(root, "step_end", "a")[-1]
+    assert end["result"] == "fail"
+    assert [c["name"] for c in end["checks"]] == ["first", "second", "third"]
+    assert [c["ok"] for c in end["checks"]] == [True, False, False]
+    assert "timed out" in end["checks"][1]["tail"]
+    assert "not run" in end["checks"][2]["tail"]
+    assert Path(root, "first.done").exists() and not Path(root, "third.done").exists()
+
+
+def test_answer_during_a_review_starts_another_review_after_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_HOLD)})
+    Path(root, "hold").touch()
+    add_unit(root, "a", ["bad"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: Path(root, "reviews.txt").exists(), 20), "no review started"
+        code, err = _cli("--root", root, "ask", "--id", "q", "--title", "Note",
+                         "--question", "Anything?", "--kind", "text")
+        assert code == 0, err
+        ledger.append(root, [{"type": "answer", "ask": "q", "rev": 1, "answer": "text",
+                              "note": "more"}], by="user")
+        Path(root, "hold").unlink()  # the first review ends after the answer
+        assert wait_for(lambda: len(of_type(root, "review")) >= 1, 20)
+    finally:
+        line.stopping = True
+        thread.join(10)
+    line, thread = run_in_thread(root)  # a restart in between
+    try:
+        assert wait_for(lambda: len(of_type(root, "review")) >= 2, 20), \
+            "no second review after the restart"
+        time.sleep(2)
+        assert len(of_type(root, "review")) == 2, "reviews did not stop"
+    finally:
+        line.stopping = True
+        thread.join(10)
+
+
+def test_orchestrator_writes_do_not_make_reviews_endless(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"],
+                     review={"every_s": 1200, "command": REVIEW_WRITES})
+    add_unit(root, "a", ["bad"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: len(of_type(root, "review")) >= 1, 20)
+        time.sleep(3)  # several turns with the unit still stopped
+        assert len(of_type(root, "review")) == 1
+        assert [e for e in read_events(root) if e.get("by") == "orchestrator"]
+    finally:
+        line.stopping = True
+        thread.join(10)
+
+
+def test_until_idle_runs_a_review_for_an_answer_given_while_the_line_was_down(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW)})
+    add_unit(root, "a", ["bad"])
+    run_idle(root)
+    assert len(of_type(root, "review")) == 1
+    code, err = _cli("--root", root, "ask", "--id", "q", "--title", "Note",
+                     "--question", "Anything?", "--kind", "text")
+    assert code == 0, err
+    ledger.append(root, [{"type": "answer", "ask": "q", "rev": 1, "answer": "text",
+                          "note": "more"}], by="user")
+    run_idle(root)
+    assert len(of_type(root, "review")) == 2
+
+
+def test_stop_during_the_first_merge_check_loses_the_step_and_starts_no_more_checks(tmp_path):
+    slow = (
+        "import os, pathlib, sys, time\n"
+        "p = pathlib.Path(os.environ['FACTORY_ROOT'], 'phase')\n"
+        "if p.exists():\n    sys.exit(0)\n"
+        "p.touch()\n"
+        "time.sleep(60)\n"
+    )
+    root = _merge_root(tmp_path, [{"name": "first", "command": py(slow)},
+                                  {"name": "second", "command": _mark("second.done")}])
+    code = "import sys; from factory import conveyor; sys.exit(conveyor.Conveyor(sys.argv[1]).run())"
+    proc = subprocess.Popen([PY, "-c", code, root], cwd=REPO)
+    try:
+        started = wait_for(lambda: of_type(root, "step_start", "a"), 10)
+        assert started, "the merge never started"
+        child = started[0]["pid"]
+        assert wait_for(lambda: Path(root, "phase").exists(), 10)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert wait_for(lambda: not _alive(child), 1.0), "a check process is left after the stop"
+    assert not Path(root, "second.done").exists(), "a check started after the stop"
+    assert [e["result"] for e in of_type(root, "step_end", "a")] == ["lost"]
+    run_idle(root)  # a restart runs the step again
+    assert [e["result"] for e in of_type(root, "step_end", "a")] == ["lost", "pass"]
+    assert unit_of(root, "a")["state"] == "done"

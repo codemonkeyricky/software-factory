@@ -134,12 +134,8 @@ class Conveyor:
         self.recovered = False
         self.complained = None
         self.beat_at = None
-        self.seen_stopped = set()
-        self.seen_answers = set()
-        self.paused_now = False
+        self.halt_lock = threading.Lock()  # guards stopping against job["proc"] registrations
         self.review_waiting = False  # a review is due but the 60 s gap has not passed yet
-        self.last_review_at = None
-        self.last_review_seq = 0
         self.started_at = time.time()
         self.generation = {}  # station -> how many times the operator resumed it
         self.paused_seen = set()
@@ -253,9 +249,12 @@ class Conveyor:
 
     def _shutdown(self):
         """Kill running steps and reviews, record unfinished steps as lost, remove the heartbeat."""
-        for job in list(self.jobs.values()):
-            if job["proc"]:
-                runner.kill_group(*job["proc"])
+        with self.halt_lock:
+            self.stopping = True  # from now on no process starts; see _on_start
+            procs = [job["proc"] for job in list(self.jobs.values())]
+        for proc in procs:
+            if proc:
+                runner.kill_group(*proc)
         if self.review_job is not None and self.review_job["proc"]:
             runner.kill_group(*self.review_job["proc"])
         for job in list(self.jobs.values()):
@@ -445,9 +444,8 @@ class Conveyor:
     def _write_review(self, data):
         """Write the review event and remember where the ledger stood after it."""
         job = data["job"]
-        written = self._append([{"type": "review", "seq_seen": job["seq_seen"],
-                                 "summary": data["summary"], "cost_usd": data["cost"]}])
-        self.last_review_seq = written[0]["seq"]
+        self._append([{"type": "review", "seq_seen": job["seq_seen"],
+                       "summary": data["summary"], "cost_usd": data["cost"]}])
         self.review_job = None
         _say(f"review: {data['summary']}")
         return True
@@ -469,7 +467,6 @@ class Conveyor:
             reason = f"{len(units)} units failed in a row: {', '.join(sorted(units))}"
             self._append([{"type": "station", "id": station, "paused": True, "reason": reason}])
             self.streak.pop(station, None)
-            self.paused_now = True
             _say(f"paused {station}: {reason}")
 
     def _humans(self, state):
@@ -572,7 +569,8 @@ class Conveyor:
 
         try:
             end = runner.run_step(self.root, self.config, unit, job["station"], job["run"],
-                                  progress, worktree=cwd, on_start=started)
+                                  progress, worktree=cwd, on_start=started,
+                                  halt=self._is_stopping)
         except Exception as exc:
             end = _fail_end(f"step raised: {exc}")
         self.results.put({"job": job, "end": end})
@@ -580,19 +578,22 @@ class Conveyor:
     def _work_merge(self, job, cfg):
         """Worker: merge the unit into the integration branch and run the checks there."""
         log = os.path.join(self.root, "run", "logs", f"{job['run']}.log")
-        deadline = time.monotonic() + cfg.get("timeout_s", STEP_TIMEOUT_S)
 
         def started(pid, pid_start):
             self._on_start(job, pid, pid_start)
 
         def checks(items, cwd):
+            # the deadline starts with the checks, not with the wait for the merge lock
+            deadline = time.monotonic() + cfg.get("timeout_s", STEP_TIMEOUT_S)
             return runner.run_checks(items, cwd, self.root, job["unit"], log,
-                                     deadline=deadline, on_start=started)
+                                     deadline=deadline, on_start=started, halt=self._is_stopping)
 
         try:
             result = gitwork.merge(self.root, job["unit"], cfg.get("checks") or [], checks)
             end = {"result": "pass" if result["ok"] else "fail", "checks": result["checks"],
                    "cost_usd": 0.0, "note": result["note"]}
+            if runner.stopped_checks(result["checks"]):
+                end = dict(end, result="lost", note=runner.STOPPED_NOTE)
         except Exception as exc:
             end = _fail_end(str(exc))
         self.results.put({"job": job, "end": end})
@@ -612,7 +613,15 @@ class Conveyor:
                 runner.kill_group(pid, pid_start)
                 return
             job["started"] = True
-        job["proc"] = (pid, pid_start)
+        with self.halt_lock:
+            job["proc"] = (pid, pid_start)
+            stopping = self.stopping
+        if stopping:  # the shutdown may have missed this process: it is killed at once
+            runner._signal_group(pid, signal.SIGKILL)
+
+    def _is_stopping(self):
+        """The halt predicate of the runner: True once the conveyor is stopping."""
+        return self.stopping
 
     def _progress(self, job, done, total, note):
         """Record a progress report of a running step; a refused one is ignored."""
@@ -625,42 +634,26 @@ class Conveyor:
     # Review
 
     def _review(self, state):
-        """Start the orchestrator review when one is due; True when it started."""
+        """Start the orchestrator review when one is due; True when it started.
+
+        Everything comes from the ledger, so a restart changes nothing. Let S be the seq_seen
+        of the last review event (0 without one). Strong triggers are a stop, an answer or a
+        station pause, each with a seq above S. The weaker ones (idle line, every_s passed)
+        count only when the ledger holds events after the last review event itself.
+        """
         cfg = self.review_cfg
         self.review_waiting = False
         if self.review_job is not None or not cfg.get("command"):
             return False
-        if self.last_review_seq == 0 and state["reviews"]:
-            self.last_review_seq = state["reviews"][-1]["seq"]  # the ledger remembers it
-            self.last_review_at = _epoch(state["reviews"][-1]["ts"])
-            return False
         day_usd = (self.config.get("budget") or {}).get("day_usd")
         if day_usd is not None and state["cost_today"] >= day_usd:
             return False
-        if state["seq"] <= self.last_review_seq:
+        last = state["reviews"][-1] if state["reviews"] else None
+        if not self._review_due(state, last, cfg):
             return False
-        now = time.time()
-        stopped = {(u["id"], u["stopped_seq"]) for u in state["units"] if u["state"] == "stopped"}
-        stopped_ids = {u["id"] for u in state["units"] if u["state"] == "stopped"}
-        human = [st for st, spec in self.stations.items() if (spec or {}).get("kind") == "human"]
-        answers = {(a["id"], a["rev"], a["answer_seq"]) for a in state["asks"]
-                   if a["state"] in ("answered", "closed")
-                   and not any(a["unit"] is not None and a["id"] == (a["unit"] + "-" + st)[:64]
-                               for st in human)
-                   and (a["kind"] == "text" or a["unit"] in stopped_ids)}
-        left = [u for u in state["units"] if u["state"] not in ("done", "dropped")]
-        active = any(u["state"] in ("ready", "working") for u in state["units"])
-        idle = bool(left) and not active
-        since = self.last_review_at if self.last_review_at is not None else self.started_at
-        due = (bool(stopped - self.seen_stopped) or bool(answers - self.seen_answers)
-               or self.paused_now or idle or now - since >= cfg.get("every_s", DEFAULT_EVERY_S))
-        if not due:
-            return False
-        if self.last_review_at is not None and now - self.last_review_at < REVIEW_GAP_S:
+        if last is not None and time.time() - _epoch(last["ts"]) < REVIEW_GAP_S:
             self.review_waiting = True  # the line is not idle: the review runs when the gap has passed
             return False
-        self.seen_stopped, self.seen_answers, self.paused_now = stopped, answers, False
-        self.last_review_at = now
         job = {"seq_seen": state["seq"], "proc": None, "thread": None}
         self.review_job = job
         thread = threading.Thread(target=self._work_review, args=(job, cfg["command"]), daemon=True)
@@ -668,6 +661,40 @@ class Conveyor:
         thread.start()
         _say("start review")
         return True
+
+    def _review_due(self, state, last, cfg):
+        """True when a stop, an answer or a station pause has a seq above S, or a weaker trigger holds.
+
+        last is the last review event (or None); S is its seq_seen.
+        """
+        seen = last["seq_seen"] if last is not None else 0
+        stopped = {unit["id"] for unit in state["units"] if unit["state"] == "stopped"}
+        if any((unit["stopped_seq"] or 0) > seen for unit in state["units"]
+               if unit["state"] == "stopped"):
+            return True
+        human = [st for st, spec in self.stations.items() if (spec or {}).get("kind") == "human"]
+        for ask in state["asks"]:
+            if ask["state"] != "answered" or (ask["answer_seq"] or 0) <= seen:
+                continue
+            at_human = ask["unit"] is not None and any(
+                ask["id"] == (ask["unit"] + "-" + st)[:64] for st in human)
+            if not at_human and (ask["kind"] == "text" or ask["unit"] in stopped):
+                return True
+        paused = {sid for sid, spec in (state.get("stations") or {}).items()
+                  if (spec or {}).get("paused")}
+        if paused and any(event.get("by") == "conveyor" and event.get("paused")
+                          and event.get("id") in paused
+                          for event in ledger.wait(self.root, seen, ["station"], 0)):
+            return True
+        after = last["seq"] if last is not None else 0
+        if state["seq"] <= after:  # the weaker triggers need events after the last review
+            return False
+        left = [unit for unit in state["units"] if unit["state"] not in ("done", "dropped")]
+        active = any(unit["state"] in ("ready", "working") for unit in state["units"])
+        if left and not active:
+            return True
+        since = _epoch(last["ts"]) if last is not None else self.started_at
+        return time.time() - since >= cfg.get("every_s", DEFAULT_EVERY_S)
 
     def _work_review(self, job, command):
         """Worker: run the review command with the orchestrator brief on stdin."""
