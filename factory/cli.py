@@ -412,7 +412,8 @@ def cmd_run(args, root):
 
 def cmd_serve(args, root):
     """Serve the dashboard for this root until Ctrl-C. The line does not run."""
-    return server.serve(root)
+    server.serve(root)
+    return 0
 
 
 def cmd_kaizen(args, root):

@@ -1,10 +1,10 @@
 """Tests for the conveyor and the factory command line. Scripts only, no network, no model."""
 
-import importlib
 import io
 import json
 import os
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -464,16 +464,15 @@ def test_each_cli_command_runs_once(tmp_path, monkeypatch):
     assert _run_cli("--root", root, "retry", "a", "--note", "again")[0] == 0
     assert _run_cli("--root", root, "wait", "--timeout", "0.2")[0] == 3
     assert _run_cli("--root", root, "run", "--once")[0] == 0
-    real_import = importlib.import_module
-
-    def fake_import(name, *args, **kwargs):
-        if name in ("factory.server", "factory.metrics"):
-            raise ImportError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(cli.importlib, "import_module", fake_import)
-    assert _run_cli("--root", root, "serve")[0] == 1
-    assert _run_cli("--root", root, "kaizen")[0] == 1
+    # serve and kaizen run through the real modules. Port 0 binds a free port,
+    # and serve_forever returns at once so serve binds and stops right away.
+    config["port"] = 0
+    (base / "factory.json").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(socketserver.BaseServer, "serve_forever", lambda self, *a, **k: None)
+    code, out, err = _run_cli("--root", root, "serve")
+    assert code == 0 and out.startswith("dashboard on http://127.0.0.1:") and err == ""
+    code, out, _ = _run_cli("--root", root, "kaizen")
+    assert code == 0 and out.strip() != ""
 
 
 def test_check_reports_unknown_station_and_exits_one(tmp_path):
