@@ -635,3 +635,128 @@ def test_old_ledger_with_an_orchestrator_reask_still_loads(root):
     state = ledger.load(root)
     assert state["error"] is None and state["seq"] == 5
     assert state["asks"][0]["state"] == "open"
+
+
+@pytest.fixture
+def gate(tmp_path):
+    """A factory with build, a human approve station and merge; route build, approve, merge."""
+    config = {"stations": {"build": {"kind": "script"}, "approve": {"kind": "human"},
+                           "merge": {"kind": "script"}},
+              "default_route": ["build", "approve", "merge"]}
+    (tmp_path / "factory.json").write_text(json.dumps(config), encoding="utf-8")
+    return tmp_path
+
+
+def waiting(root, uid):
+    return unit_state(root, uid)["waiting_on"]
+
+
+def gate_at_approve(root):
+    """Unit a has built and waits at approve; unit b needs a's approval and has not started."""
+    add(root, [goal(), unit("a", ["build", "approve", "merge"])])
+    add(root, [start("r1", "a", 0, "build"), end("r1", "pass", 1), ask_event("a-approve", uid="a")])
+    add(root, [unit("b", ["build"], needs=["ask:a-approve"])])
+
+
+def approve_yes(root):
+    """The user answers yes at approve and the conveyor passes the human step."""
+    add(root, [answer("a-approve", 1, "yes")], by="user")
+    add(root, [start("r2", "a", 1, "approve", pid=None, pid_start=None), end("r2", "pass", 2),
+               ask_close("a-approve")])
+
+
+def test_b_is_not_held_by_a_passed_approval(gate):
+    gate_at_approve(gate)
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    approve_yes(gate)
+    assert waiting(gate, "b") == []
+    assert unit_state(gate, "b")["state"] == "ready"
+
+
+def test_b_is_not_held_once_a_is_done(gate):
+    gate_at_approve(gate)
+    approve_yes(gate)
+    add(gate, [start("r3", "a", 2, "merge"), end("r3", "pass", 3)])
+    assert unit_state(gate, "a")["state"] == "done"
+    assert waiting(gate, "b") == []
+    assert unit_state(gate, "b")["state"] == "ready"
+
+
+def test_b_is_not_held_after_a_stops_at_merge_and_is_retried_there(gate):
+    gate_at_approve(gate)
+    approve_yes(gate)
+    add(gate, [start("r3", "a", 2, "merge"), end("r3", "fail", None, "boom", checks=FAILED_CHECK)])
+    assert unit_state(gate, "a")["state"] == "stopped"
+    add(gate, [retry("a", None, "again")], by="orchestrator")
+    assert unit_state(gate, "a")["step"] == 2
+    assert waiting(gate, "b") == []
+    assert unit_state(gate, "b")["state"] == "ready"
+
+
+def test_merge_fail_sent_back_to_build_makes_the_approval_stale(gate):
+    gate_at_approve(gate)
+    approve_yes(gate)
+    add(gate, [start("r3", "a", 2, "merge"), end("r3", "fail", 0, "again", checks=FAILED_CHECK)])
+    assert ask_state(gate, "a-approve") == "closed"
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    add(gate, [start("r4", "a", 0, "build"), end("r4", "pass", 1)])
+    assert waiting(gate, "a") == ["ask:a-approve"]
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    with pytest.raises(LedgerError, match="has no answered ask"):
+        add(gate, [start("r5", "a", 1, "approve", pid=None, pid_start=None)], "conveyor")
+    add(gate, [ask_event("a-approve", uid="a")])
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    add(gate, [answer("a-approve", 2, "yes")], by="user")
+    assert waiting(gate, "b") == []
+
+
+def test_retry_from_build_after_approval_makes_the_approval_stale(gate):
+    gate_at_approve(gate)
+    approve_yes(gate)
+    add(gate, [retry("a", 0, "rebuild")], by="orchestrator")
+    assert ask_state(gate, "a-approve") == "closed"
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    add(gate, [start("r3", "a", 0, "build"), end("r3", "pass", 1)])
+    assert waiting(gate, "a") == ["ask:a-approve"]
+    add(gate, [ask_event("a-approve", uid="a")])
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    add(gate, [answer("a-approve", 2, "yes")], by="user")
+    assert waiting(gate, "b") == []
+
+
+def test_change_keeps_b_waiting_until_a_later_yes(gate):
+    gate_at_approve(gate)
+    add(gate, [answer("a-approve", 1, "change", "redo")], by="user")
+    add(gate, [start("r2", "a", 1, "approve", pid=None, pid_start=None),
+               end("r2", "fail", 0, "redo"), ask_close("a-approve")])
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    add(gate, [start("r3", "a", 0, "build"), end("r3", "pass", 1)])
+    add(gate, [ask_event("a-approve", uid="a")])
+    assert waiting(gate, "b") == ["ask:a-approve"]
+    add(gate, [answer("a-approve", 2, "yes")], by="user")
+    add(gate, [start("r4", "a", 1, "approve", pid=None, pid_start=None), end("r4", "pass", 2),
+               ask_close("a-approve")])
+    assert waiting(gate, "b") == []
+
+
+def test_second_visit_to_the_same_human_station_needs_a_new_answer(tmp_path):
+    config = {"stations": {"build": {"kind": "script"}, "approve": {"kind": "human"},
+                           "merge": {"kind": "script"}},
+              "default_route": ["build"]}
+    (tmp_path / "factory.json").write_text(json.dumps(config), encoding="utf-8")
+    root = tmp_path
+    add(root, [goal(), unit("a", ["build", "approve", "merge", "approve"])])
+    add(root, [start("r1", "a", 0, "build"), end("r1", "pass", 1), ask_event("a-approve", uid="a")])
+    approve_yes(root)
+    add(root, [start("r3", "a", 2, "merge"), end("r3", "pass", 3)])
+    assert unit_state(root, "a")["state"] == "needs_human"
+    assert waiting(root, "a") == ["ask:a-approve"]
+    with pytest.raises(LedgerError, match="has no answered ask"):
+        add(root, [start("r4", "a", 3, "approve", pid=None, pid_start=None)], "conveyor")
+    with pytest.raises(LedgerError, match="closed"):
+        add(root, [answer("a-approve", 1, "yes")], by="user")
+    add(root, [ask_event("a-approve", uid="a")])
+    add(root, [answer("a-approve", 2, "yes")], by="user")
+    add(root, [start("r4", "a", 3, "approve", pid=None, pid_start=None), end("r4", "pass", 4),
+               ask_close("a-approve")])
+    assert unit_state(root, "a")["state"] == "done"

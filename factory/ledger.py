@@ -299,13 +299,18 @@ class _Replay:
         return ask if ask is not None and ask["unit"] == uid else None
 
     def _stale(self, ask):
-        """True when a human-step ask was made before its unit arrived at that step again."""
+        """True when the unit arrived again, after the ask's revision, at a step at or before
+        the last human station that asks for this ask. Moving past that station is not stale."""
         unit = self.units.get(ask["unit"]) if ask["unit"] is not None else None
         if unit is None:
             return False
-        human_ids = {(unit["id"] + "-" + st)[:64] for st in unit["route"]
-                     if self.kinds.get(st) == "human"}
-        return ask["id"] in human_ids and ask["rev_seq"] <= unit["arrived_seq"]
+        stations = [i for i, st in enumerate(unit["route"])
+                    if self.kinds.get(st) == "human" and (unit["id"] + "-" + st)[:64] == ask["id"]]
+        if not stations:
+            return False
+        last = max(stations)
+        return any(step <= last and seq >= ask["rev_seq"]
+                   for step, seq in unit["arrivals"].items())
 
     def answered_open(self, aid):
         """True when an ask has an answer that is not closed and not stale: asking it again would wipe it."""
@@ -400,7 +405,7 @@ class _Replay:
             "created_seq": seq, "step": 0, "run": None, "stopped": False,
             "stopped_reason": None, "stopped_seq": None, "dropped": False, "fails": {},
             "rescues": 0, "started_at": None, "finished_at": None, "goto_note": None,
-            "last_fail": None, "arrived_seq": seq,
+            "last_fail": None, "arrived_seq": seq, "arrivals": {0: seq},
         }
 
     def _on_unit_drop(self, event):
@@ -425,6 +430,7 @@ class _Replay:
                               f"a retry may name a step from 0 to {unit['step']}")
         unit.update(step=step, fails={}, stopped=False, stopped_reason=None,
                     goto_note=event["note"], finished_at=None, arrived_seq=event["seq"])
+        unit["arrivals"][step] = event["seq"]
         if event["by"] == "orchestrator":
             unit["rescues"] += 1
         elif event["by"] in ("cli", "user"):
@@ -482,6 +488,7 @@ class _Replay:
         unit["run"] = None
         if goto is not None:
             unit.update(step=goto, arrived_seq=event["seq"])
+            unit["arrivals"][goto] = event["seq"]
         if result == "pass":
             unit.update(last_fail=None, goto_note=None)
             if goto == route_len:

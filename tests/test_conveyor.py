@@ -1120,3 +1120,25 @@ def test_merge_passes_and_names_the_files_it_leaves_out(tmp_path):
     assert git(root_path, "show", "integration:good.txt") == "x"
     assert "scratch.txt" not in git(root_path, "ls-tree", "--name-only", "integration").split()
     assert Path(root_path, "run", "worktrees", "a", "scratch.txt").is_file()
+
+
+def test_unit_needing_an_approval_runs_after_the_answer_even_once_its_unit_moved_on(tmp_path):
+    stations = {"build": {"kind": "script", "command": py(PASS)},
+                "approve": {"kind": "human"},
+                "merge": {"kind": "script", "command": py(PASS)}}
+    root = make_root(tmp_path, stations, ["build", "approve", "merge"])
+    add_unit(root, "a")
+    run_idle(root)
+    assert unit_of(root, "a")["state"] == "needs_human"
+    ledger.append(root, [{"type": "unit", "id": "b", "goal": "g", "title": "Unit b",
+                          "route": ["build"], "needs": ["ask:a-approve"]}], by="cli")
+    run_idle(root)
+    assert unit_of(root, "b")["waiting_on"] == ["ask:a-approve"]
+    assert of_type(root, "step_start", "b") == []
+    ledger.append(root, [{"type": "answer", "ask": "a-approve", "rev": 1, "answer": "yes",
+                          "note": ""}], by="user")
+    run_idle(root)
+    assert unit_of(root, "a")["state"] == "done"
+    assert unit_of(root, "b")["state"] == "done"
+    answered = next(a for a in ledger.load(root)["asks"] if a["id"] == "a-approve")
+    assert of_type(root, "step_start", "b")[0]["seq"] > answered["answer_seq"]
