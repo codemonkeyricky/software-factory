@@ -52,6 +52,13 @@ def _small_root(tmp_path, max_rescues=2):
     return str(root)
 
 
+def _served_file(root, ask_id, name):
+    """Put a file where the dashboard serves an ask's named files from."""
+    path = Path(root, "ledger", "files", ask_id, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("notes\n", encoding="utf-8")
+
+
 def _events(root):
     """Every ledger line as a dict, oldest first."""
     text = Path(root, "ledger", "ledger.jsonl").read_text(encoding="utf-8")
@@ -237,16 +244,17 @@ def test_ask_refuses_a_batch_with_a_goal(tmp_path):
 
 def test_ask_one_line_form_opens_a_choice_ask(tmp_path):
     root = _small_root(tmp_path)
+    _served_file(root, "units", "notes.txt")
     code, out, _ = _run_cli("--root", root, "ask", "--id", "units", "--title", "Units",
                             "--question", "Metric or imperial?", "--kind", "choice",
                             "--option", "metric=Metric", "--option", "imperial=Imperial",
-                            "--recommend", "metric", "--unit", "u", "--file", "notes.md")
+                            "--recommend", "metric", "--unit", "u", "--file", "notes.txt")
     assert code == 0 and out.strip() == "opened 1 ask(s)"
     ask = next(a for a in ledger.load(root)["asks"] if a["id"] == "units")
     assert ask["state"] == "open" and ask["unit"] == "u" and ask["recommend"] == "metric"
     assert ask["options"] == [{"id": "metric", "label": "Metric"},
                               {"id": "imperial", "label": "Imperial"}]
-    assert ask["files"] == ["notes.md"]
+    assert ask["files"] == ["notes.txt"]
 
 
 def test_ask_one_line_form_names_the_missing_flag_in_one_line(tmp_path):
@@ -440,8 +448,9 @@ def test_status_lists_a_choice_answer_for_a_stopped_unit_before_the_stations(tmp
     ledger.append(root, [{"type": "answer", "ask": "units-system", "rev": 1, "answer": "metric",
                           "note": "use metric units"}], by="user")
     lines = _status_out(root)
-    assert lines[2] == "answered units-system for u: Metric (use metric units)"
-    assert lines[3].startswith("build: ")
+    assert lines[2] == "attention answered units-system: Answer to Units? is ready: act on it"
+    assert lines[3] == "answered units-system for u: Metric (use metric units)"
+    assert lines[4].startswith("build: ")
 
 
 def test_status_lists_an_approve_answer_for_a_stopped_unit(tmp_path):
@@ -497,3 +506,90 @@ def test_orchestrator_may_ask_again_after_the_answer_is_closed(tmp_path, monkeyp
     code, out, _ = _run_cli("--root", root, "ask", "--id", "u-approve", "--title", "Again",
                             "--question", "Again?", "--kind", "approve", "--unit", "u")
     assert code == 0 and out.strip() == "opened 1 ask(s)"
+
+
+def test_status_says_attention_none_when_no_loop_is_open(tmp_path):
+    lines = _status_out(_small_root(tmp_path))
+    assert lines[2] == "attention: none"
+
+
+def test_status_lists_a_stopped_unit_as_an_attention_line(tmp_path):
+    lines = _status_out(_stopped_root(tmp_path))
+    assert lines[2].startswith("attention stopped u: ")
+    assert len(lines[2]) <= len("attention stopped u: ") + 159
+
+
+def test_check_refuses_max_every_s_below_every_s_or_not_whole(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"],
+        review={"every_s": 1200, "command": [], "max_every_s": 600}))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1
+    assert "review.max_every_s must not be less than review.every_s" in out
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"],
+        review={"every_s": 1200, "command": [], "max_every_s": 1.5}))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1
+    assert "review.max_every_s must be a whole number" in out
+
+
+def test_check_accepts_max_every_s_at_or_above_every_s(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "bin" / "factory", "")
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"]}}, ["build"],
+        review={"every_s": 1200, "command": [], "max_every_s": 14400}))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 0 and out.strip() == "OK"
+
+
+def test_add_unit_with_a_look_alike_title_adds_it_and_prints_a_note(tmp_path):
+    root = _small_root(tmp_path)
+    code, out, _ = _run_cli("--root", root, "add", "unit", "--id", "v", "--goal", "g",
+                            "--title", "  unit ", "--brief", "B")
+    assert code == 0
+    assert out.splitlines() == [
+        "added 1 event(s)",
+        f"note: v looks like u ({_unit(root)['state']}): drop one if it is the same work"]
+    assert {u["id"] for u in ledger.load(root)["units"]} == {"u", "v"}
+
+
+def test_add_unit_with_a_dropped_look_alike_title_prints_no_note(tmp_path):
+    root = _small_root(tmp_path)
+    assert _run_cli("--root", root, "drop", "u", "--note", "not needed")[0] == 0
+    code, out, _ = _run_cli("--root", root, "add", "unit", "--id", "v", "--goal", "g",
+                            "--title", "Unit", "--brief", "B")
+    assert code == 0 and out.strip() == "added 1 event(s)"
+
+
+def test_add_update_of_an_existing_unit_prints_no_note(tmp_path):
+    root = _small_root(tmp_path)
+    code, out, _ = _run_cli("--root", root, "add", "unit", "--id", "u", "--goal", "g",
+                            "--title", "UNIT", "--brief", "B")
+    assert code == 0 and out.strip() == "added 1 event(s)"
+
+
+def test_ask_refuses_a_file_that_is_not_served_and_writes_nothing(tmp_path):
+    root = _small_root(tmp_path)
+    before = _events(root)
+    code, out, err = _run_cli("--root", root, "ask", "--id", "units", "--title", "Units",
+                              "--question", "Q?", "--kind", "text", "--file", "missing.txt")
+    assert code == 1 and out == ""
+    assert "ledger/files/units/missing.txt" in err
+    assert _events(root) == before
+
+
+def test_ask_json_batch_refuses_when_one_named_file_is_missing(tmp_path):
+    root = _small_root(tmp_path)
+    _served_file(root, "ok", "plan.txt")
+    before = _events(root)
+    batch = _write_json(tmp_path / "asks.json", [
+        {"id": "ok", "title": "OK", "question": "Q?", "kind": "text", "files": ["plan.txt"]},
+        {"id": "bad", "title": "Bad", "question": "Q?", "kind": "text", "files": ["gone.txt"]},
+    ])
+    code, _out, err = _run_cli("--root", root, "ask", batch)
+    assert code == 1
+    assert "ledger/files/bad/gone.txt" in err
+    assert _events(root) == before

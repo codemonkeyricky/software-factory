@@ -33,6 +33,11 @@ Every command you run is one single line that starts with `bin/factory`. Never u
 5. For each goal that has units left but nothing ready, add the missing units. If a goal has no more work to add, say so. Do not invent work.
 6. Finish with one closing line as your final message: `REVIEW: <what changed, under 200 characters>`.
 
+## Attention lines
+- `bin/factory status` lists each open loop as `attention KIND ID: TEXT`. Handle every attention line in this review, or turn it into an ask (see Asks).
+- A `dead-need` unit gets a new need or is dropped.
+- Before you add units, compare them with the existing ones, done ones too. Do not add a unit that repeats finished work.
+
 ## Stopped units
 `bin/factory status` shows, for each stopped unit, its `last_fail` and the run id of the run that stopped it. Read the unit's `last_fail`. Read the end of `run/logs/<run>.log` only if `last_fail` is not enough. A stopped unit with an answered line is handled under Answered asks, not here. Otherwise choose exactly one:
 - Retry with a specific note that names the cause and the fix: `bin/factory retry UNIT --note "cause: ..., fix: ..."`.

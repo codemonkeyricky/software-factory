@@ -11,9 +11,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from factory import conveyor, gitwork, ledger, metrics, schedule, server
+from factory import attention, conveyor, gitwork, ledger, metrics, schedule, server
 
 STATUS_LINES = 25
+ATTENTION_LINES = 8
 NEXT_LINES = 30
 DEFAULT_WIP = 1
 DEFAULT_WAIT_S = 60
@@ -213,9 +214,12 @@ def _review_problems(review):
     if not isinstance(review, dict):
         return ["review must be an object"]
     out = []
-    for key in ("every_s", "max_rescues"):
+    for key in ("every_s", "max_rescues", "max_every_s"):
         if key in review and not _is_count(review[key]):
             out.append(f"review.{key} must be a whole number")
+    every = review.get("every_s", conveyor.DEFAULT_EVERY_S)
+    if _is_count(review.get("max_every_s")) and _is_count(every) and review["max_every_s"] < every:
+        out.append("review.max_every_s must not be less than review.every_s")
     command = review.get("command")
     if command is not None and not (isinstance(command, list)
                                     and all(isinstance(item, str) for item in command)):
@@ -325,6 +329,15 @@ def _last_run(state, unit_id):
     return runs[-1] if runs else None
 
 
+def _attention_lines(state):
+    """One line per open loop, or "attention: none"; capped at ATTENTION_LINES."""
+    loops = attention.open_loops(state)
+    if not loops:
+        return ["attention: none"]
+    lines = [f"attention {loop['kind']} {loop['id']}: {loop['text']}" for loop in loops]
+    return _cap([], [("attention lines", lines)], ATTENTION_LINES)
+
+
 def _status_lines(state, config):
     """The lines of the status command."""
     units = state["units"]
@@ -334,6 +347,7 @@ def _status_lines(state, config):
         counts[unit["state"]] = counts.get(unit["state"], 0) + 1
     fixed = [f"units: {len(left)} left of {len(units)}",
              "states: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none")]
+    fixed += _attention_lines(state)
     stations = []
     for sid, spec in (config.get("stations") or {}).items():
         busy = sum(1 for u in units if u["state"] == "working" and _station_of(u) == sid)
@@ -583,6 +597,30 @@ def _add_event(args):
     return event
 
 
+def _title_key(title):
+    """A title with case and runs of spaces ignored."""
+    return " ".join((title or "").lower().split())
+
+
+def _look_alike_notes(state, events):
+    """A note line for each new unit whose title matches a unit that is not dropped.
+
+    A unit whose id already exists is an update and gets no note.
+    """
+    known = {u["id"] for u in state["units"]}
+    live = [u for u in state["units"] if u["state"] != "dropped"]
+    notes = []
+    for event in events:
+        key = _title_key(event.get("title"))
+        if event.get("type") != "unit" or event.get("id") in known or not key:
+            continue
+        for other in live:
+            if other["id"] != event["id"] and _title_key(other.get("title")) == key:
+                notes.append(f"note: {event['id']} looks like {other['id']} ({other['state']}): "
+                             "drop one if it is the same work")
+    return notes
+
+
 def cmd_add(args, root):
     """Append goal and unit events: the one-line forms, a JSON file or stdin; other events refuse."""
     if args.source in ADD_TYPES:
@@ -595,8 +633,11 @@ def cmd_add(args, root):
             raise CliError(f"add takes a JSON file or the flags, not both: {' '.join(flags)}")
         events = _read_events(args.source)
     _only_types(events, ADD_TYPES, "add")
+    notes = _look_alike_notes(_state(root), events)
     written = _append(root, events)
     print(f"added {written} event(s)")
+    for line in notes:
+        print(line)
     return 0
 
 
@@ -621,6 +662,23 @@ def _ask_event(args):
     return event
 
 
+def _unserved_files(root, events):
+    """The first named file of the asks that the dashboard would not serve, as a CliError message.
+
+    Uses the dashboard's own rule (server.preview_file) on the batch's ask and its files.
+    """
+    for event in events:
+        ask_id, names = event.get("id"), event.get("files") or []
+        for name in names:
+            if not isinstance(ask_id, str) or not isinstance(name, str):
+                return f"ask {ask_id!r}: file {name!r} cannot be served"
+            fake = {"asks": [{"id": ask_id, "files": names}]}
+            if server.preview_file(root, fake, ask_id, name) is None:
+                return (f"ask {ask_id}: file {name} is not served; "
+                        f"expected at ledger/files/{ask_id}/{name}")
+    return None
+
+
 def cmd_ask(args, root):
     """Open asks: the one-line form, a JSON file or stdin; any other event refuses the batch."""
     if args.source is None:
@@ -634,6 +692,9 @@ def cmd_ask(args, root):
         for event in events:
             event.setdefault("type", "ask")
     _only_types(events, ("ask",), "ask")
+    problem = _unserved_files(root, events)
+    if problem is not None:
+        raise CliError(problem)
     written = _append(root, events)
     print(f"opened {written} ask(s)")
     return 0
