@@ -375,3 +375,27 @@ def test_orchestrator_retry_past_an_approve_step_is_refused_and_the_unit_still_w
     assert code == 1 and "retry from step 3 is past step 2 of u" in err
     assert _unit(root)["step"] == 2 and _unit(root)["state"] == "needs_human"
     assert not [e for e in _events(root) if e["type"] == "unit_retry"]
+
+
+def test_check_refuses_commit_on_human_station_and_without_git(tmp_path):
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config(
+        {"approve": {"kind": "human", "commit": True}}, ["approve"]))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1 and "station approve: commit does not apply to a human station" in out
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"], "commit": True}}, ["build"]))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1 and "station build: commit needs git; factory.json has no git section" in out
+
+
+def test_check_accepts_commit_with_git_and_refuses_a_non_bool(tmp_path):
+    root = tmp_path / "line"
+    git = {"base": "main", "integration": "factory/integration"}
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"], "commit": True}}, ["build"], git=git))
+    assert _run_cli("--root", str(root), "check")[:2] == (0, "OK\n")
+    _write_json(root / "factory.json", _config(
+        {"build": {"kind": "script", "command": ["true"], "commit": "yes"}}, ["build"], git=git))
+    code, out, _ = _run_cli("--root", str(root), "check")
+    assert code == 1 and "station build: commit must be true or false" in out

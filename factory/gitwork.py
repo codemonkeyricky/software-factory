@@ -165,6 +165,30 @@ def changed(root, unit: str) -> bool:
     return bool(_git(path, "status", "--porcelain").stdout.strip())
 
 
+def uncommitted(root, unit: str) -> list[str]:
+    """Paths of the files left uncommitted in the unit worktree; ignored files are not counted."""
+    _check_id(unit)
+    path = _unit_path(root, unit)
+    if not path.is_dir():
+        return []
+    listing = _git(path, "status", "--porcelain", "--untracked-files=all").stdout
+    return [line[3:] for line in listing.splitlines() if line.strip()]
+
+
+LEFT_OUT_SHOWN = 3
+
+
+def _left_out_note(root, unit: str) -> str | None:
+    """A note naming the uncommitted files a merge leaves out, or None when there are none."""
+    files = uncommitted(root, unit)
+    if not files:
+        return None
+    more = f" (+{len(files) - LEFT_OUT_SHOWN} more)" if len(files) > LEFT_OUT_SHOWN else ""
+    names = ", ".join(files[:LEFT_OUT_SHOWN])
+    return (f"uncommitted files would be lost: {names}{more}; "
+            'set "commit": true on the station that writes them')
+
+
 def _set_aside(root, unit: str, path: Path) -> str:
     """Remove the unit worktree and rename its branch to unit/<id>-old-<n>."""
     branch = f"unit/{unit}"
@@ -252,7 +276,10 @@ def _merge_into(root, unit: str, checks: list, run_checks, base: str, integratio
     before = _branch_sha(root, integration)
     _rollback(int_path, before)
     branch = f"unit/{unit}"
+    left = _left_out_note(root, unit)
     if not _branch_exists(root, branch) or _is_ancestor(root, branch, integration):
+        if left is not None:
+            return {"ok": False, "note": left, "checks": []}
         note = "nothing to merge"
     else:
         _guard(int_path)
@@ -273,6 +300,8 @@ def _merge_into(root, unit: str, checks: list, run_checks, base: str, integratio
             text = (result.stdout + result.stderr).strip()
             return {"ok": False, "note": f"merge conflict: {text}", "checks": []}
         note = f"merged {branch}"
+    if left is not None:
+        note = f"{note}; {left}"
     try:
         results = run_checks(checks, str(int_path))
     except Exception as exc:  # the caller's checks raised: undo the merge
@@ -308,7 +337,8 @@ def _merge_into(root, unit: str, checks: list, run_checks, base: str, integratio
 def merge(root, unit: str, checks: list, run_checks) -> dict:
     """Merge a unit into integration, run checks there, and undo everything on failure.
 
-    `run_checks(checks, cwd)` returns `[{"name", "ok", ...}]`.
+    `run_checks(checks, cwd)` returns `[{"name", "ok", ...}]`. Files left uncommitted in the
+    unit worktree are not merged: with nothing else to merge the merge fails, else the note names them.
     """
     _check_id(unit)
     base, integration = _settings(root)

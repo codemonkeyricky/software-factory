@@ -539,3 +539,30 @@ def test_checkout_that_appears_during_checks_stops_the_branch_move(tmp_path):
     assert snapshot(user) == seen["snap"]
     assert run_git(user, "rev-parse", "--abbrev-ref", "HEAD") == "factory/integration"
     assert not (integration_path(root) / "f.txt").exists()
+
+
+def test_uncommitted_lists_left_out_files_and_names_three_in_the_note(tmp_path):
+    root = make_root(tmp_path)
+    commit_file(root, "a", "f.txt", "x\n")
+    path = Path(gitwork.ensure(root, "a"))
+    for name in ("b.txt", "c.txt", "d.txt", "e.txt"):
+        (path / name).write_text("x\n")
+    assert gitwork.uncommitted(root, "a") == ["b.txt", "c.txt", "d.txt", "e.txt"]
+    result = gitwork.merge(root, "a", [], lambda checks, cwd: [])
+    assert result["ok"] is True
+    assert result["note"] == ('merged unit/a; uncommitted files would be lost: b.txt, c.txt, d.txt '
+                              '(+1 more); set "commit": true on the station that writes them')
+    assert (path / "b.txt").read_text() == "x\n"
+
+
+def test_merge_with_only_uncommitted_files_fails_and_keeps_them(tmp_path):
+    root = make_root(tmp_path)
+    path = Path(gitwork.ensure(root, "a"))
+    (path / "scratch.txt").write_text("x\n")
+    calls = []
+    result = gitwork.merge(root, "a", [], lambda checks, cwd: calls.append(cwd) or [])
+    assert result == {"ok": False, "checks": [],
+                      "note": ('uncommitted files would be lost: scratch.txt; '
+                               'set "commit": true on the station that writes them')}
+    assert calls == []
+    assert (path / "scratch.txt").read_text() == "x\n"

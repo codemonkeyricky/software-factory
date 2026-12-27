@@ -4,7 +4,7 @@ Every module follows this file exactly. Change it here first, then in the code.
 
 **Files under `--root`:** `factory.json` (config), `ledger/ledger.jsonl` (append only, kept in git), `ledger/files/<ask>/` (previews), `run/` (ignored: locks, logs, worktrees).
 
-**factory.json:** `{"name","port":8990,"stations":{<id>:{"kind":"script"|"agent"|"human","command":[argv],"prompt":"agents/x.md","checks":[{"name","command":[argv]}],"wip":int,"timeout_s":int,"retries":int,"on_fail":station|null}},"default_route":[ids],"budget":{"run_usd":1,"day_usd":10},"review":{"every_s":1200,"command":[argv],"max_rescues":2},"station_stop_after":3}`. In argv, `{unit}`, `{root}`, `{worktree}` and `{prompt_file}` are replaced as whole strings; no shell.
+**factory.json:** `{"name","port":8990,"stations":{<id>:{"kind":"script"|"agent"|"human","command":[argv],"prompt":"agents/x.md","checks":[{"name","command":[argv]}],"wip":int,"timeout_s":int,"retries":int,"on_fail":station|null,"commit":bool}},"default_route":[ids],"budget":{"run_usd":1,"day_usd":10},"review":{"every_s":1200,"command":[argv],"max_rescues":2},"station_stop_after":3}`. In argv, `{unit}`, `{root}`, `{worktree}` and `{prompt_file}` are replaced as whole strings; no shell.
 
 **Event:** `{"v":1,"seq":line number from 1,"ts":ISO UTC,"by":"user"|"conveyor"|"orchestrator"|"cli","type",...}`. Only the server writes `by:user`. Ids match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`.
 
@@ -51,6 +51,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 **Config**
 - Top-level `"git": {"base":"main","integration":"factory/integration"}` or `null`. With `null` there are no worktrees: `{worktree}` is `{root}`, and nothing is committed or merged.
 - A station may have `"builtin":"merge"` instead of `command` (kind `script`). The conveyor then calls `gitwork.merge` with that station's `checks`.
+- A station may have `"commit": true|false`. The default is true for an agent and false for a script. It needs git: `check` refuses it on a human station or when `git` is null. With true, a passed step is committed (`gitwork.commit_all`) as an agent step is. With false, a script's files stay uncommitted in the unit worktree.
 - An agent station may have `"must_change": true`: the step fails unless the unit has uncommitted changes or a non-empty `git diff integration...unit/<id>`. A merge of the integration branch adds a commit with no content, so it does not count.
 - Placeholders are replaced inside each argv item. There is never a shell. Commands and checks run with cwd = the worktree. `command` may be empty for a station that only has checks.
 - Defaults when missing: wip 1, timeout_s 1800, retries 1, on_fail null, checks [].
@@ -108,6 +109,7 @@ These settle anything the parts above leave open. Where they differ, this sectio
 - `refresh` runs before every agent step: it merges the integration branch into the unit branch. On a conflict it undoes the merge, keeps the old branch as `unit/<id>-old-<n>`, starts again from the integration branch and says so in the note.
 - Full signature: `gitwork.merge(root, unit, checks, run_checks)`; `run_checks(checks, cwd)` returns the check results. In `gitwork`, `unit` is the unit id.
 - `merge`: record the sha, merge with `--no-ff`, run the checks there. On any failure reset that worktree hard to the recorded sha. It never touches the user's checkout, never pushes, and refuses if the integration branch is `main`, `master` or `base`.
+- Uncommitted files in the unit worktree (ignored files do not count) are never merged. When nothing else is left to merge, the merge fails with the note `uncommitted files would be lost: a, b, c (+n more); set "commit": true on the station that writes them` (first three names). Otherwise the merge goes on and its note says the same after `merged unit/<id>;`. The files stay in the unit worktree either way.
 
 **Processes**
 - One conveyor per root: `run/conveyor.lock` (flock). It writes `run/conveyor.json` `{"pid","ts"}` every 5 s; `conveyor_alive` means `ts` is under 15 s old and the pid exists.

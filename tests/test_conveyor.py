@@ -362,7 +362,7 @@ def test_refresh_is_skipped_when_uncommitted_work_is_left(tmp_path):
                      git={"base": "main", "integration": "integration"})
     path = gitwork.ensure(root, "a")
     Path(path, "scratch.txt").write_text("kept\n", encoding="utf-8")
-    conveyor.Conveyor(root)._prepare({"unit": "a", "run": "r1", "commit": False}, "agent")
+    conveyor.Conveyor(root)._prepare({"unit": "a", "run": "r1", "commit": False}, {"kind": "agent"})
     assert Path(path, "scratch.txt").read_text(encoding="utf-8") == "kept\n"
 
 
@@ -1056,3 +1056,67 @@ def test_user_checkout_of_integration_refuses_merge_then_retry_after_switch_merg
     run_idle(root)
     assert unit_of(root, "b")["state"] == "done"
     assert git(root_path, "show", "integration:b.txt") == "done"
+
+
+def write_file(name):
+    """An argv for a script that writes one file in the unit worktree."""
+    return py(f"import pathlib; pathlib.Path({name!r}).write_text('x\\n')")
+
+
+def test_script_station_with_commit_true_commits_its_files(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {"build": {"kind": "script", "command": write_file("out.txt"), "commit": True}}
+    root = make_root(tmp_path, stations, ["build"], git={"base": "main", "integration": "integration"})
+    add_unit(root, "a")
+    run_idle(root)
+    assert unit_of(root, "a")["state"] == "done"
+    assert git(root_path, "show", "unit/a:out.txt") == "x"
+
+
+def test_script_station_without_commit_leaves_its_files_uncommitted(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {"build": {"kind": "script", "command": write_file("out.txt")}}
+    root = make_root(tmp_path, stations, ["build"], git={"base": "main", "integration": "integration"})
+    add_unit(root, "a")
+    run_idle(root)
+    assert unit_of(root, "a")["state"] == "done"
+    assert Path(root_path, "run", "worktrees", "a", "out.txt").is_file()
+    assert "out.txt" not in git(root_path, "ls-tree", "--name-only", "unit/a").split()
+
+
+def test_merge_fails_when_only_uncommitted_files_are_left_to_merge(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {"build": {"kind": "script", "command": write_file("out.txt")},
+                "merge": {"kind": "script", "builtin": "merge"}}
+    root = make_root(tmp_path, stations, ["build", "merge"],
+                     git={"base": "main", "integration": "integration"})
+    add_unit(root, "a")
+    run_idle(root)
+    merge_end = of_type(root, "step_end", "a")[-1]
+    assert merge_end["result"] == "fail"
+    assert merge_end["note"] == ('uncommitted files would be lost: out.txt; '
+                                 'set "commit": true on the station that writes them')
+    assert Path(root_path, "run", "worktrees", "a", "out.txt").is_file()
+    assert "out.txt" not in git(root_path, "ls-tree", "--name-only", "integration").split()
+
+
+def test_merge_passes_and_names_the_files_it_leaves_out(tmp_path):
+    root_path = tmp_path / "factory"
+    git_repo(root_path)
+    stations = {"build": {"kind": "script", "command": write_file("good.txt"), "commit": True},
+                "scratch": {"kind": "script", "command": write_file("scratch.txt")},
+                "merge": {"kind": "script", "builtin": "merge"}}
+    root = make_root(tmp_path, stations, ["build", "scratch", "merge"],
+                     git={"base": "main", "integration": "integration"})
+    add_unit(root, "a")
+    run_idle(root)
+    assert unit_of(root, "a")["state"] == "done"
+    merge_end = of_type(root, "step_end", "a")[-1]
+    assert merge_end["result"] == "pass"
+    assert merge_end["note"].startswith("merged unit/a; uncommitted files would be lost: scratch.txt")
+    assert git(root_path, "show", "integration:good.txt") == "x"
+    assert "scratch.txt" not in git(root_path, "ls-tree", "--name-only", "integration").split()
+    assert Path(root_path, "run", "worktrees", "a", "scratch.txt").is_file()

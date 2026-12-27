@@ -532,16 +532,20 @@ class Conveyor:
             if cfg.get("builtin") == "merge":
                 self._launch(job, self._work_merge, cfg)
             else:
-                cwd = self._prepare(job, cfg.get("kind", "script"))
+                cwd = self._prepare(job, cfg)
                 self._launch(job, self._work_step, unit, cwd)
         except Exception as exc:  # the step fails; the line goes on
             self.pending.append({"job": job, "end": _fail_end(str(exc))})
 
-    def _prepare(self, job, kind):
-        """Make the unit's worktree, and refresh it before an agent step; None when git is off."""
+    def _prepare(self, job, cfg):
+        """Make the unit's worktree, and refresh it before an agent step; None when git is off.
+
+        A step is committed when its station's "commit" is true; the default is true for agents.
+        """
         if not self.git:
             return None
-        job["commit"] = kind == "agent"
+        kind = cfg.get("kind", "script")
+        job["commit"] = cfg.get("commit", kind == "agent")
         unit = job["unit"]
         path = gitwork.ensure(self.root, unit)
         if kind == "agent" and not gitwork.changed(self.root, unit):

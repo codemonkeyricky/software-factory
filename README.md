@@ -36,6 +36,10 @@ Port 8990 may be taken. Either start with `bin/factory --root ~/work/my-line up 
 
 Keep the factory root out of `~/.claude`. Agents may not edit files there, so every unit that needs an edit fails.
 
+## A station that is a script and writes files
+
+A script station does not commit what it writes. Its files stay uncommitted in the unit's worktree, and the merge leaves them out, with a note that names them. To keep them, set `"commit": true` on that station, so a passed step is committed as an agent's work is. `check` refuses `commit` on a human station and when `git` is null.
+
 ## How work flows
 
 ```

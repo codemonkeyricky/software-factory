@@ -27,7 +27,7 @@ RESCUE_LIMIT = "rescue limit reached: ask the user"
 CONFIG_KEYS = ("name", "port", "stations", "default_route", "budget", "review",
                "station_stop_after", "git")
 STATION_KEYS = ("kind", "command", "prompt", "checks", "wip", "timeout_s", "retries",
-                "on_fail", "builtin", "must_change")
+                "on_fail", "builtin", "must_change", "commit")
 STATION_KINDS = ("script", "agent", "human")
 DEFAULT_PORT = 8990
 DEFAULT_RETRIES = 1
@@ -174,7 +174,7 @@ def _problems(root):
     if not isinstance(stations, dict):
         return out + ["stations must be an object"]
     for sid, spec in stations.items():
-        out += _station_problems(root, sid, spec)
+        out += _station_problems(root, sid, spec, config.get("git"))
     for sid in config.get("default_route") or []:
         if sid not in stations:
             out.append(f"unknown station {sid!r} in default_route")
@@ -223,7 +223,7 @@ def _review_problems(review):
     return out
 
 
-def _station_problems(root, sid, spec):
+def _station_problems(root, sid, spec, git):
     """Problems of one station."""
     if not isinstance(spec, dict):
         return [f"station {sid} must be an object"]
@@ -240,7 +240,20 @@ def _station_problems(root, sid, spec):
         out.append(f"station {sid}: prompt file missing: {prompt}")
     if spec.get("builtin") not in (None, "merge"):
         out.append(f"station {sid}: builtin must be merge")
+    if "commit" in spec:
+        out += _commit_problems(sid, spec, git)
     return out
+
+
+def _commit_problems(sid, spec, git):
+    """Problems of a station's commit setting: a bool, on a station that is not human, with git on."""
+    if not isinstance(spec["commit"], bool):
+        return [f"station {sid}: commit must be true or false"]
+    if spec.get("kind") == "human":
+        return [f"station {sid}: commit does not apply to a human station"]
+    if git is None:
+        return [f"station {sid}: commit needs git; factory.json has no git section"]
+    return []
 
 
 def _git_problems(git):
