@@ -1,0 +1,15 @@
+{
+  "name": "Demo car line",
+  "port": 8990,
+  "git": null,
+  "stations": {
+    "press": {"kind": "script", "command": ["python3", "step.py", "press"], "wip": 2, "timeout_s": 60, "retries": 1},
+    "weld": {"kind": "script", "command": ["python3", "step.py", "weld"], "wip": 2, "timeout_s": 60, "retries": 1},
+    "approve": {"kind": "human", "wip": 99},
+    "paint": {"kind": "script", "command": ["python3", "step.py", "paint"], "wip": 1, "timeout_s": 60, "retries": 1},
+    "inspect": {"kind": "script", "checks": [{"name": "inspect", "command": ["python3", "step.py", "inspect"]}], "wip": 1, "timeout_s": 60, "retries": 1, "on_fail": null}
+  },
+  "default_route": ["press", "weld", "paint", "inspect"],
+  "budget": {"run_usd": 1, "day_usd": 10},
+  "station_stop_after": 3
+}

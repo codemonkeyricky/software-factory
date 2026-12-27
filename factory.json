@@ -1,0 +1,52 @@
+{
+  "name": "Software factory",
+  "port": 8990,
+  "git": {"base": "main", "integration": "factory/integration"},
+  "stations": {
+    "build": {
+      "kind": "agent",
+      "prompt": "agents/builder.md",
+      "must_change": true,
+      "wip": 3,
+      "timeout_s": 1800,
+      "retries": 2,
+      "checks": [],
+      "command": ["claude", "-p", "--model", "haiku", "--output-format", "json", "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Grep,Glob,Bash(python3 -m pytest:*)", "--max-budget-usd", "1", "--no-session-persistence"]
+    },
+    "verify": {
+      "kind": "script",
+      "wip": 2,
+      "retries": 2,
+      "on_fail": "build",
+      "checks": [{"name": "tests", "command": ["python3", "-m", "pytest", "-q"]}]
+    },
+    "review": {
+      "kind": "agent",
+      "prompt": "agents/reviewer.md",
+      "wip": 1,
+      "retries": 1,
+      "on_fail": "build",
+      "command": ["claude", "-p", "--model", "haiku", "--output-format", "json", "--setting-sources", "project", "--strict-mcp-config", "--allowedTools", "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*)", "--max-budget-usd", "1", "--no-session-persistence"]
+    },
+    "approve": {
+      "kind": "human",
+      "wip": 99
+    },
+    "merge": {
+      "kind": "script",
+      "builtin": "merge",
+      "wip": 1,
+      "retries": 2,
+      "on_fail": "build",
+      "checks": [{"name": "tests", "command": ["python3", "-m", "pytest", "-q"]}]
+    }
+  },
+  "default_route": ["build", "verify", "merge"],
+  "budget": {"run_usd": 1, "day_usd": 10},
+  "review": {
+    "every_s": 1200,
+    "max_rescues": 2,
+    "command": ["claude", "-p", "--model", "sonnet", "--output-format", "json", "--setting-sources", "project", "--strict-mcp-config", "--allowedTools", "Read,Grep,Glob,Bash(bin/factory:*)", "--max-budget-usd", "1", "--no-session-persistence"]
+  },
+  "station_stop_after": 3
+}
