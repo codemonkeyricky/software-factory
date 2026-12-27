@@ -55,6 +55,13 @@ goal and units (ledger) -> build -> verify -> merge -> factory/integration
 - `merge` merges the unit branch into `factory/integration` with `--no-ff`, runs the checks there, and undoes the merge if they fail.
 - Every step writes its result to the ledger. Nothing is kept only in memory.
 
+## How the line keeps moving
+
+- The script polls the ledger every second. That check costs no tokens.
+- A model review starts on a stop or an answer. It also starts on a timer while open loops exist (work nobody is handling): every 20 minutes (`review.every_s`), doubling to 4 hours (`review.max_every_s`) while a review changes nothing.
+- A quiet factory costs nothing: with no open loops and no new events, no review runs.
+- `bin/factory up` must stay running. It runs the line and the dashboard; if it stops, nothing moves.
+
 ## The Toyota ideas and where they live
 
 | Idea | What it does here | Where |
