@@ -249,7 +249,7 @@ def test_each_event_type_is_written_and_replayed(root):
     assert units["c"]["route"] == ["plan", "build", "ship"]
     assert state["goals"] == [{"id": "g1", "title": "Goal g1", "priority": 1,
                                "units": 2, "units_done": 0}]
-    assert state["stations"] == {"build": {"paused": True, "reason": "maint"}}
+    assert state["stations"] == {"build": {"paused": True, "reason": "maint", "by": "conveyor"}}
     assert state["asks"][0]["state"] == "closed" and state["asks"][0]["answer"] == "yes"
     assert [d["answer"] for d in state["decisions"]] == ["yes"]
     assert state["runs"][0]["result"] == "pass" and state["runs"][0]["done"] == 1
@@ -760,3 +760,33 @@ def test_second_visit_to_the_same_human_station_needs_a_new_answer(tmp_path):
     add(root, [start("r4", "a", 3, "approve", pid=None, pid_start=None), end("r4", "pass", 4),
                ask_close("a-approve")])
     assert unit_state(root, "a")["state"] == "done"
+
+
+def test_review_ok_is_stored_and_absent_means_true(root):
+    add(root, [goal(), unit("a", ["build"])])
+    add(root, [{"type": "review", "seq_seen": 2, "summary": "review failed: boom",
+                "cost_usd": 0.0, "ok": False}])
+    add(root, [{"type": "review", "seq_seen": 2, "summary": "fine", "cost_usd": 0.0}])
+    reviews = ledger.load(root)["reviews"]
+    assert [r["ok"] for r in reviews] == [False, True]
+
+
+def test_old_review_without_ok_loads_as_true(root):
+    add(root, [goal()])
+    path = ledger.ledger_file(root)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"v": 1, "seq": 2, "ts": "2026-12-01T00:00:00Z", "by": "conveyor",
+                                 "type": "review", "seq_seen": 1, "summary": "old",
+                                 "cost_usd": 0.0}) + "\n")
+    state = ledger.load(root)
+    assert state["error"] is None
+    assert state["reviews"][0]["ok"] is True
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None, "false"])
+def test_non_boolean_review_ok_is_refused(root, bad):
+    add(root, [goal()])
+    before = ledger_bytes(root)
+    with pytest.raises(LedgerError):
+        add(root, [{"type": "review", "seq_seen": 0, "summary": "x", "cost_usd": 0.0, "ok": bad}])
+    assert ledger_bytes(root) == before

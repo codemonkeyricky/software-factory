@@ -509,7 +509,8 @@ class _Replay:
 
     def _on_station(self, event):
         self._known_station(event["id"])
-        self.stations[event["id"]] = {"paused": event["paused"], "reason": event["reason"]}
+        self.stations[event["id"]] = {"paused": event["paused"], "reason": event["reason"],
+                                      "by": event["by"]}
 
     def _on_ask(self, event):
         unit_id = event.get("unit")
@@ -575,6 +576,7 @@ class _Replay:
         self.reviews.append({
             "seq": event["seq"], "ts": event["ts"], "seq_seen": event["seq_seen"],
             "summary": event["summary"], "cost_usd": event["cost_usd"],
+            "ok": event.get("ok", True),
         })
 
     # Snapshot

@@ -227,7 +227,8 @@
         "type": {"enum": ["review"]},
         "seq_seen": {"$ref": "#/$defs/count"},
         "summary": {"$ref": "#/$defs/text"},
-        "cost_usd": {"$ref": "#/$defs/money"}
+        "cost_usd": {"$ref": "#/$defs/money"},
+        "ok": {"type": "boolean"}
       },
       "additionalProperties": false
     }
