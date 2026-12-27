@@ -238,6 +238,8 @@ a { color: var(--accent); overflow-wrap: anywhere; }
 .stop-list { display: grid; gap: 12px; }
 .stop { display: grid; gap: 6px; border: 1px solid var(--stopped); border-radius: 4px; padding: 10px; }
 .stop-next { font-weight: 700; }
+.loop { display: grid; gap: 4px; border: 1px solid var(--line); border-radius: 4px; padding: 10px; }
+.loop p { margin: 0; }
 .stop-cmds { display: grid; gap: 4px; font-family: monospace; font-size: .85rem; overflow-wrap: anywhere; }
 pre {
   margin: 0;
@@ -312,6 +314,11 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     <h2 id="waiting-title">Waiting for you (<span id="waiting-count" aria-live="polite">0</span>)</h2>
     <p id="waiting-empty" class="empty">Nothing is waiting for you. The line goes on.</p>
     <div id="waiting-list" class="asks"></div>
+  </section>
+
+  <section class="card" id="attention-section" aria-labelledby="attention-title" hidden>
+    <h2 id="attention-title">Needs the orchestrator (<span id="attention-count">0</span>)</h2>
+    <div id="attention-list" class="stop-list"></div>
   </section>
 
   <section class="card" aria-labelledby="line-title">
@@ -773,6 +780,54 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
       ? "No questions for you. " + stopped + (stopped === 1 ? " stopped unit needs" : " stopped units need") + " a decision, see below."
       : "Nothing is waiting for you.";
     return moving ? text + " The line goes on." : text;
+  }
+
+  // ---- needs the orchestrator ----------------------------------------
+
+  function agoText(ms) {
+    return duration(ms) + " ago";
+  }
+
+  // Timing line for every open loop: when the last check ran and when the next one starts.
+  function attentionTiming(nextPollS) {
+    var reviews = data.state.reviews || [];
+    var last = reviews.length ? reviews[reviews.length - 1] : null;
+    if (!last) { return nextPollS === null ? "" : "No check yet"; }
+    var lastMs = Date.parse(last.ts);
+    if (isNaN(lastMs)) { return ""; }
+    var text = "Last check " + agoText(now.getTime() - lastMs);
+    if (nextPollS === null || nextPollS === undefined) { return text; }
+    var leftMs = lastMs + Number(nextPollS) * 1000 - now.getTime();
+    if (leftMs <= 0) { return "Next check starts now"; }
+    return text + ", next in " + duration(leftMs);
+  }
+
+  function makeLoop() {
+    var node = el("article", "loop");
+    node._p = { text: el("p"), timing: el("p", "small muted"), failed: el("p", "small") };
+    node.append(node._p.text, node._p.timing, node._p.failed);
+    return node;
+  }
+
+  function updateLoop(node, loop, timing, failed) {
+    setText(node._p.text, loop.text);
+    setText(node._p.timing, timing);
+    setHidden(node._p.timing, timing === "");
+    setText(node._p.failed, "Last check failed");
+    setHidden(node._p.failed, !failed);
+  }
+
+  function renderAttention() {
+    var attention = data.attention || {};
+    var list = attention.loops || [];
+    var reviews = data.state.reviews || [];
+    var last = reviews.length ? reviews[reviews.length - 1] : null;
+    var failed = Boolean(last && last.ok === false);
+    var timing = attentionTiming(attention.next_poll_s === undefined ? null : attention.next_poll_s);
+    setText(nodes.attentionCount, list.length);
+    setHidden(nodes.attentionSection, list.length === 0);
+    sync(nodes.attentionList, list, function (loop) { return loop.kind + ":" + loop.id; }, makeLoop,
+      function (node, loop) { updateLoop(node, loop, timing, failed); });
   }
 
   function renderWaiting() {
@@ -1272,6 +1327,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     renderTitle(waiting);
     renderLine();
     renderStopped();
+    renderAttention();
     renderGoals();
     renderTable();
     renderChart();
@@ -1308,7 +1364,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
   function init() {
     var ids = ["name", "line-state", "error-bar", "conn", "left", "of", "progress", "eta", "cost",
       "waiting-count", "waiting-empty", "waiting-list", "line", "stopped-section", "stopped-count",
-      "stopped-list", "goals", "goals-empty", "filter-text", "filter-state", "table-count", "units-body",
+      "stopped-list", "attention-section", "attention-count", "attention-list", "goals", "goals-empty", "filter-text", "filter-state", "table-count", "units-body",
       "show-more", "chart", "chart-value", "chart-summary", "failures-empty", "failures", "decision-count",
       "decisions-empty", "decisions"];
     ids.forEach(function (id) {
