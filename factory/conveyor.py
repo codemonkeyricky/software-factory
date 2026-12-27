@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from factory import gitwork, ledger, runner, schedule
+from factory import attention, gitwork, ledger, runner, schedule
 
 SLEEP_S = 1.0
 POLL_S = 0.2
@@ -29,6 +29,8 @@ REVIEW_GAP_S = 60
 STOP_JOIN_S = 10
 SUMMARY_CHARS = 200
 DEFAULT_EVERY_S = 1200
+DEFAULT_MAX_EVERY_S = 14400
+FAILURE_LIMIT = 3  # trailing failed reviews after which a held-back review no longer counts as waiting
 STEP_TIMEOUT_S = 1800  # a station's timeout_s when it has none; merge checks use it too
 
 
@@ -115,6 +117,19 @@ def summary_of(text):
     return text.strip()[:SUMMARY_CHARS] or "no summary"
 
 
+def _review_fault(out, is_error):
+    """Why a review failed, or None when it ran and reported no error."""
+    if out["timed_out"]:
+        return "timed out"
+    if out["error"]:
+        return out["error"]
+    if out["rc"] != 0:
+        return runner._exit_note(out)
+    if is_error:
+        return "agent reported an error"
+    return None
+
+
 class Conveyor:
     """Runs the factory line for one root."""
 
@@ -135,7 +150,7 @@ class Conveyor:
         self.complained = None
         self.beat_at = None
         self.halt_lock = threading.Lock()  # guards stopping against job["proc"] registrations
-        self.review_waiting = False  # a review is due but the 60 s gap has not passed yet
+        self.review_waiting = False  # a review is due but a gap (not the poll timer) holds it
         self.started_at = time.time()
         self.generation = {}  # station -> how many times the operator resumed it
         self.paused_seen = set()
@@ -445,7 +460,7 @@ class Conveyor:
         """Write the review event and remember where the ledger stood after it."""
         job = data["job"]
         self._append([{"type": "review", "seq_seen": job["seq_seen"],
-                       "summary": data["summary"], "cost_usd": data["cost"]}])
+                       "summary": data["summary"], "cost_usd": data["cost"], "ok": data["ok"]}])
         self.review_job = None
         _say(f"review: {data['summary']}")
         return True
@@ -641,9 +656,11 @@ class Conveyor:
         """Start the orchestrator review when one is due; True when it started.
 
         Everything comes from the ledger, so a restart changes nothing. Let S be the seq_seen
-        of the last review event (0 without one). Strong triggers are a stop, an answer or a
-        station pause, each with a seq above S. The weaker ones (idle line, every_s passed)
-        count only when the ledger holds events after the last review event itself.
+        of the last review event that is ok (0 without one). Event triggers have a seq above S:
+        a stop, an answer, a station pause, or an idle line with units left. Timer triggers need
+        no new event: open loops that nobody handles, or events after the last review, once the
+        poll wait has passed. After a failed review the wait is 60 s, doubled for each trailing
+        failure, and never more than every_s.
         """
         cfg = self.review_cfg
         self.review_waiting = False
@@ -653,11 +670,16 @@ class Conveyor:
         if day_usd is not None and state["cost_today"] >= day_usd:
             return False
         last = state["reviews"][-1] if state["reviews"] else None
-        if not self._review_due(state, last, cfg):
+        kind = self._review_due(state, last, cfg)
+        if kind is None:
             return False
-        if last is not None and time.time() - _epoch(last["ts"]) < REVIEW_GAP_S:
-            self.review_waiting = True  # the line is not idle: the review runs when the gap has passed
-            return False
+        failures = attention.review_failures(state)
+        if last is not None or kind == "timer":
+            since = _epoch(last["ts"]) if last is not None else self.started_at
+            if time.time() - since < self._gap(state, kind, failures, cfg):
+                # Held back. A poll wait alone is not waiting, and neither is a line that failed 3 times.
+                self.review_waiting = failures < FAILURE_LIMIT and not (kind == "timer" and failures == 0)
+                return False
         job = {"seq_seen": state["seq"], "proc": None, "thread": None}
         self.review_job = job
         thread = threading.Thread(target=self._work_review, args=(job, cfg["command"]), daemon=True)
@@ -666,16 +688,30 @@ class Conveyor:
         _say("start review")
         return True
 
-    def _review_due(self, state, last, cfg):
-        """True when a stop, an answer or a station pause has a seq above S, or a weaker trigger holds.
+    def _gap(self, state, kind, failures, cfg):
+        """Seconds to wait after the last review before the next one may start."""
+        every_s = cfg.get("every_s", DEFAULT_EVERY_S)
+        if failures:
+            return max(REVIEW_GAP_S, min(every_s, REVIEW_GAP_S * 2 ** failures))
+        if kind == "timer":
+            max_every_s = cfg.get("max_every_s", DEFAULT_MAX_EVERY_S)
+            return max(REVIEW_GAP_S, attention.next_poll_s(state, every_s, max_every_s))
+        return REVIEW_GAP_S
 
-        last is the last review event (or None); S is its seq_seen.
+    def _review_due(self, state, last, cfg):
+        """The trigger that makes a review due: "event", "timer" or None.
+
+        "event": a stop, an answer or a station pause with a seq above S, or an idle line (no
+        unit ready or working while units are left) with events after the last review.
+        "timer": open loops, or any events after the last review; the poll wait decides when.
+        An ask at a human station never counts. last is the last review event (or None).
         """
-        seen = last["seq_seen"] if last is not None else 0
+        ok = [review for review in state["reviews"] if review.get("ok", True) is not False]
+        seen = ok[-1]["seq_seen"] if ok else 0
         stopped = {unit["id"] for unit in state["units"] if unit["state"] == "stopped"}
         if any((unit["stopped_seq"] or 0) > seen for unit in state["units"]
                if unit["state"] == "stopped"):
-            return True
+            return "event"
         human = [st for st, spec in self.stations.items() if (spec or {}).get("kind") == "human"]
         for ask in state["asks"]:
             if ask["state"] != "answered" or (ask["answer_seq"] or 0) <= seen:
@@ -683,25 +719,30 @@ class Conveyor:
             at_human = ask["unit"] is not None and any(
                 ask["id"] == (ask["unit"] + "-" + st)[:64] for st in human)
             if not at_human and (ask["kind"] == "text" or ask["unit"] in stopped):
-                return True
+                return "event"
         paused = {sid for sid, spec in (state.get("stations") or {}).items()
                   if (spec or {}).get("paused")}
         if paused and any(event.get("by") == "conveyor" and event.get("paused")
                           and event.get("id") in paused
                           for event in ledger.wait(self.root, seen, ["station"], 0)):
-            return True
+            return "event"
         after = last["seq"] if last is not None else 0
-        if state["seq"] <= after:  # the weaker triggers need events after the last review
-            return False
-        left = [unit for unit in state["units"] if unit["state"] not in ("done", "dropped")]
-        active = any(unit["state"] in ("ready", "working") for unit in state["units"])
-        if left and not active:
-            return True
-        since = _epoch(last["ts"]) if last is not None else self.started_at
-        return time.time() - since >= cfg.get("every_s", DEFAULT_EVERY_S)
+        if state["seq"] > after:  # the weaker triggers need events after the last review
+            left = [unit for unit in state["units"] if unit["state"] not in ("done", "dropped")]
+            active = any(unit["state"] in ("ready", "working") for unit in state["units"])
+            if left and not active:
+                return "event"
+            return "timer"
+        if attention.open_loops(state):
+            return "timer"
+        return None
 
     def _work_review(self, job, command):
-        """Worker: run the review command with the orchestrator brief on stdin."""
+        """Worker: run the review command with the orchestrator brief on stdin.
+
+        A review fails when the command cannot start, times out, exits non-zero or its JSON
+        says is_error. A failed review keeps its cost and its summary starts with "review failed: ".
+        """
         lines = []
 
         def on_line(stream, line):
@@ -711,17 +752,22 @@ class Conveyor:
         def on_start(pid):
             job["proc"] = (pid, runner._proc_start(pid))
 
-        summary, cost = "no summary", 0.0
+        summary, cost, ok = "no summary", 0.0, False
         try:
             brief = Path(self.root, "agents", "orchestrator.md")
             text_in = brief.read_text(encoding="utf-8") if brief.is_file() else ""
             env = dict(os.environ, FACTORY_ROOT=self.root, FACTORY_ACTOR="orchestrator")
             log = os.path.join(self.root, "run", "logs", f"review-{int(time.time() * 1000)}.log")
             argv = runner._subst(list(command), {"root": self.root, "worktree": self.root})
-            runner._run_process(argv, self.root, env, time.monotonic() + REVIEW_TIMEOUT_S,
-                                log, "review", on_line, on_start, text_in)
-            cost, text, _is_error = runner._agent_output(lines)
-            summary = summary_of(text if text is not None else "\n".join(lines))
+            out = runner._run_process(argv, self.root, env, time.monotonic() + REVIEW_TIMEOUT_S,
+                                      log, "review", on_line, on_start, text_in)
+            cost, text, is_error = runner._agent_output(lines)
+            fault = _review_fault(out, is_error)
+            if fault is None:
+                ok = True
+                summary = summary_of(text if text is not None else "\n".join(lines))
+            else:
+                summary = f"review failed: {fault}"
         except Exception as exc:
             summary = f"review failed: {exc}"
-        self.results.put({"review": {"job": job, "summary": summary, "cost": cost}})
+        self.results.put({"review": {"job": job, "summary": summary, "cost": cost, "ok": ok}})
