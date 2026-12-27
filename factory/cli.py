@@ -598,8 +598,10 @@ def _add_event(args):
 
 
 def _title_key(title):
-    """A title with case and runs of spaces ignored."""
-    return " ".join((title or "").lower().split())
+    """A title with case and runs of spaces ignored; "" when the title is not a string."""
+    if not isinstance(title, str):
+        return ""
+    return " ".join(title.lower().split())
 
 
 def _look_alike_notes(state, events):
@@ -666,9 +668,12 @@ def _unserved_files(root, events):
     """The first named file of the asks that the dashboard would not serve, as a CliError message.
 
     Uses the dashboard's own rule (server.preview_file) on the batch's ask and its files.
+    Files that are not a list are left to the schema check, which refuses them.
     """
     for event in events:
         ask_id, names = event.get("id"), event.get("files") or []
+        if not isinstance(names, list):
+            continue
         for name in names:
             if not isinstance(ask_id, str) or not isinstance(name, str):
                 return f"ask {ask_id!r}: file {name!r} cannot be served"

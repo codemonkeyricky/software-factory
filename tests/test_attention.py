@@ -124,10 +124,27 @@ def test_failed_reviews_wait_60_seconds_doubled_per_trailing_failure():
     assert attention.next_poll_s(one, 1200, 14400) == 120
     two = state(reviews=[review(5, 4), review(6, 5, ok=False), review(7, 6, ok=False)])
     assert attention.next_poll_s(two, 1200, 14400) == 240
-    assert attention.next_poll_s(two, 200, 14400) == 200
+    assert attention.next_poll_s(two, 1200, 200) == 200
     many = state(reviews=[review(n, n - 1, ok=False) for n in range(1, 12)])
-    assert attention.next_poll_s(many, 1200, 14400) == 1200
-    assert attention.next_poll_s(many, 200000, 14400) == 60 * 2 ** 11
+    assert attention.next_poll_s(many, 1200, 200000) == 60 * 2 ** 11
+    assert attention.next_poll_s(many, 200000, 14400) == 14400
+
+
+def test_failed_reviews_double_until_they_reach_max_every_s():
+    seven = state(reviews=[review(n, n - 1, ok=False) for n in range(1, 8)])
+    assert attention.next_poll_s(seven, 1200, 14400) == 60 * 2 ** 7 == 7680
+    eight = state(reviews=[review(n, n - 1, ok=False) for n in range(1, 9)])
+    assert attention.next_poll_s(eight, 1200, 14400) == 14400
+    nine = state(reviews=[review(n, n - 1, ok=False) for n in range(1, 10)])
+    assert attention.next_poll_s(nine, 1200, 14400) == 14400
+
+
+def test_next_poll_s_is_never_under_60_seconds():
+    assert attention.next_poll_s(state(), 0, 14400) >= 60
+    assert attention.next_poll_s(state(), 1, 14400) >= 60
+    chain = [review(3, 2), review(4, 3), review(5, 4)]
+    assert attention.next_poll_s(state(reviews=chain), 0, 14400) >= 60
+    assert attention.next_poll_s(state(reviews=chain), 1, 14400) >= 60
 
 
 def test_one_quiet_review_doubles_once():

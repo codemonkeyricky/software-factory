@@ -100,16 +100,16 @@ def review_failures(state):
 
 
 def next_poll_s(state, every_s, max_every_s):
-    """Return the seconds to wait after the last review before polling again.
+    """Return the seconds to wait after the last review before polling again, never under MIN_GAP_S.
 
-    After n trailing failed reviews the wait is max(60, min(every_s, 60 * 2**n)).
+    After n trailing failed reviews the wait is max(60, min(max_every_s, 60 * 2**n)).
     Otherwise it starts at every_s and doubles once for each trailing review that changed
     nothing, never above max_every_s.
     """
     failures = review_failures(state)
     if failures:
         gap = MIN_GAP_S * 2 ** min(failures, MAX_DOUBLINGS)
-        return max(MIN_GAP_S, min(every_s, gap))
+        return max(MIN_GAP_S, min(max_every_s, gap))
     reviews = state.get("reviews") or []
     doublings = 0
     for index in range(len(reviews) - 1, -1, -1):
@@ -117,4 +117,4 @@ def next_poll_s(state, every_s, max_every_s):
             break
         doublings += 1
     doublings = min(doublings, MAX_DOUBLINGS)
-    return max(every_s, min(every_s * (2 ** doublings), max_every_s))
+    return max(MIN_GAP_S, every_s, min(every_s * (2 ** doublings), max_every_s))

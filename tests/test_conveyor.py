@@ -1159,6 +1159,8 @@ REVIEW_FLAKY = (
 )
 REVIEW_IGNORES = "import sys\nsys.stdin.read()\nprint('REVIEW: looked, changed nothing')\n"
 REVIEW_FAILS = "import sys\nsys.stdin.read()\nsys.exit(1)\n"
+REVIEW_HUGE = "import sys\nsys.stdin.read()\nprint('x' * 30000)\nsys.exit(1)\n"
+REVIEW_SILENT = "import sys\nsys.stdin.read()\n"
 CLOCK_T0 = 1_800_000_000  # a whole epoch second, so the ledger stamps are exact
 
 
@@ -1218,6 +1220,7 @@ def test_failed_review_is_recorded_not_ok_and_the_same_stop_is_reviewed_again(tm
 
 def test_review_that_ignores_a_stopped_unit_is_polled_again_with_no_new_events(tmp_path, monkeypatch):
     monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0.2)
+    monkeypatch.setattr(attention, "MIN_GAP_S", 0.2)
     stations = {"bad": {"kind": "script", "command": py(FAIL)}}
     root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1, "command": py(REVIEW_IGNORES)})
     add_unit(root, "a", ["bad"])
@@ -1232,6 +1235,40 @@ def test_review_that_ignores_a_stopped_unit_is_polled_again_with_no_new_events(t
         thread.join(10)
     assert all(r["ok"] is True for r in of_type(root, "review"))
     assert [e["type"] for e in read_events(root) if e["type"] != "review"] == before
+
+
+def test_failed_review_with_a_huge_last_line_is_recorded_and_cut(tmp_path):
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_HUGE)})
+    add_unit(root, "a", ["bad"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: len(of_type(root, "review")) >= 1, 30), "no review was recorded"
+        assert wait_for(lambda: line.review_job is None, 30), "review_job was never cleared"
+    finally:
+        line.stopping = True
+        thread.join(10)
+    reviews = of_type(root, "review")
+    assert len(reviews) == 1, reviews
+    assert reviews[0]["ok"] is False
+    assert reviews[0]["summary"].startswith("review failed: ")
+    assert len(reviews[0]["summary"]) <= conveyor.SUMMARY_CHARS
+    assert line.review_job is None
+
+
+def test_every_s_0_with_a_stop_that_the_review_ignores_runs_one_review_and_ends(tmp_path, monkeypatch):
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 0, "command": py(REVIEW_SILENT)})
+    add_unit(root, "a", ["bad"])
+    line = conveyor.Conveyor(root)
+    thread = threading.Thread(target=line.run, kwargs={"until_idle": True}, daemon=True)
+    thread.start()
+    thread.join(60)
+    ended = not thread.is_alive()
+    line.stopping = True
+    thread.join(10)
+    assert ended, "run --until-idle did not end"
+    assert len(of_type(root, "review")) == 1
 
 
 def test_until_idle_ends_with_an_always_failing_review(tmp_path, monkeypatch):

@@ -593,3 +593,37 @@ def test_ask_json_batch_refuses_when_one_named_file_is_missing(tmp_path):
     assert code == 1
     assert "ledger/files/bad/gone.txt" in err
     assert _events(root) == before
+
+
+def test_add_json_unit_with_a_non_string_title_is_a_clean_error_and_writes_nothing(tmp_path):
+    root = _small_root(tmp_path)
+    before = _events(root)
+    batch = _write_json(tmp_path / "units.json", [
+        {"type": "goal", "id": "g", "title": "G", "priority": 0},
+        {"type": "unit", "id": "v", "goal": "g", "title": 5, "brief": "B", "priority": 0}])
+    code, out, err = _run_cli("--root", root, "add", batch)
+    assert code == 1 and out == ""
+    assert "title" in err and "Traceback" not in err
+    assert _events(root) == before
+
+
+def test_ask_json_with_files_that_is_a_number_is_a_clean_error_and_writes_nothing(tmp_path):
+    root = _small_root(tmp_path)
+    before = _events(root)
+    batch = _write_json(tmp_path / "asks.json", [
+        {"id": "q", "title": "Q", "question": "Q?", "kind": "text", "files": 5}])
+    code, out, err = _run_cli("--root", root, "ask", batch)
+    assert code == 1 and out == ""
+    assert "files" in err and "Traceback" not in err
+    assert _events(root) == before
+
+
+def test_ask_json_with_files_that_is_a_string_is_not_read_letter_by_letter(tmp_path):
+    root = _small_root(tmp_path)
+    before = _events(root)
+    batch = _write_json(tmp_path / "asks.json", [
+        {"id": "q", "title": "Q", "question": "Q?", "kind": "text", "files": "a.png"}])
+    code, out, err = _run_cli("--root", root, "ask", batch)
+    assert code == 1 and out == ""
+    assert "files" in err and "is not served" not in err
+    assert _events(root) == before

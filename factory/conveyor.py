@@ -660,7 +660,7 @@ class Conveyor:
         a stop, an answer, a station pause, or an idle line with units left. Timer triggers need
         no new event: open loops that nobody handles, or events after the last review, once the
         poll wait has passed. After a failed review the wait is 60 s, doubled for each trailing
-        failure, and never more than every_s.
+        failure, and never more than max_every_s.
         """
         cfg = self.review_cfg
         self.review_waiting = False
@@ -772,4 +772,4 @@ class Conveyor:
                 summary = f"review failed: {fault}"
         except Exception as exc:
             summary = f"review failed: {exc}"
-        self.results.put({"review": {"job": job, "summary": summary, "cost": cost, "ok": ok}})
+        self.results.put({"review": {"job": job, "summary": summary[:SUMMARY_CHARS], "cost": cost, "ok": ok}})
