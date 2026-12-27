@@ -30,6 +30,8 @@ Every module follows this file exactly. Change it here first, then in the code.
 - `lost` does not use up an attempt.
 - At a human station the conveyor writes the ask. `yes` passes the step; `change` needs a note and sends the unit back to the nearest earlier agent station with that note.
 - An invalid line is reported in `error`, and writers refuse to append until it is fixed. Batches are all or nothing. Appends use flock plus fsync.
+- On append only, an `ask` event by `orchestrator` with the id of an ask that is answered, not closed and not stale is refused: `ask ID is answered: act on the answer, then close it`. Replay does not apply this rule, so a ledger that already holds such an event still loads. Other writers are not changed.
+- `bin/factory status` lists, before the station lines, one `answered ASK for UNIT: LABEL (NOTE)` line for each answered ask that is not closed and is a text ask or names a stopped unit. LABEL is the option label for choice, `yes` or `change` for approve, and the note for text (then no parenthesis). The parenthesis is left out when the note is empty, and `for UNIT` when the ask has no unit. Closed asks are not listed. These lines are cut last when the status is too long. A `stopped` line ends with `last line` set to the last line of the check's tail, or, with no failed check, the last line of `last_fail.note`.
 
 **`ledger.load(root)` returns:** `{"seq","error","goals":[],"units":[{...fields,"state","step","steps","attempt","rescues","progress":0..1,"run","waiting_on":[],"last_fail"}],"stations":{},"asks":[{...,"rev","state":"open"|"answered"|"closed","answer","answer_seq"}],"decisions":[newest first],"runs":[],"reviews":[],"cost_today"}`. Unit progress = (finished steps + reported part of the current step) / steps.
 

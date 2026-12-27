@@ -399,3 +399,101 @@ def test_check_accepts_commit_with_git_and_refuses_a_non_bool(tmp_path):
         {"build": {"kind": "script", "command": ["true"], "commit": "yes"}}, ["build"], git=git))
     code, out, _ = _run_cli("--root", str(root), "check")
     assert code == 1 and "station build: commit must be true or false" in out
+
+
+def _stopped_root(tmp_path, checks=None, note="command exited 1: pick a system"):
+    """A root with goal g and unit u stopped at its only station, build, with the given note."""
+    root = tmp_path / "line"
+    _write_json(root / "factory.json", _config({"build": {"kind": "script", "command": ["true"]}},
+                                              ["build"]))
+    ledger.append(str(root), [
+        {"type": "goal", "id": "g", "title": "Goal", "priority": 0},
+        {"type": "unit", "id": "u", "goal": "g", "title": "Unit", "brief": "B"},
+    ], by="cli")
+    ledger.append(str(root), [{"type": "step_start", "unit": "u", "step": 0, "station": "build",
+                               "run": "r1", "attempt": 1, "pid": 1234, "pid_start": 77}],
+                  by="conveyor")
+    ledger.append(str(root), [{"type": "step_end", "run": "r1", "result": "fail",
+                               "checks": checks or [], "cost_usd": 0.0, "note": note,
+                               "goto": None}], by="conveyor")
+    return str(root)
+
+
+def _status_out(root):
+    """The lines of the status command."""
+    code, out, _ = _run_cli("--root", root, "status")
+    assert code == 0
+    return out.splitlines()
+
+
+def _choice_ask(aid, unit):
+    """A choice ask event with a metric and an imperial option."""
+    return {"type": "ask", "id": aid, "title": "Units?", "question": "Which?", "kind": "choice",
+            "options": [{"id": "metric", "label": "Metric"},
+                        {"id": "imperial", "label": "Imperial"}],
+            "files": [], "unit": unit, "recommend": "metric"}
+
+
+def test_status_lists_a_choice_answer_for_a_stopped_unit_before_the_stations(tmp_path):
+    root = _stopped_root(tmp_path)
+    ledger.append(root, [_choice_ask("units-system", "u")], by="cli")
+    ledger.append(root, [{"type": "answer", "ask": "units-system", "rev": 1, "answer": "metric",
+                          "note": "use metric units"}], by="user")
+    lines = _status_out(root)
+    assert lines[2] == "answered units-system for u: Metric (use metric units)"
+    assert lines[3].startswith("build: ")
+
+
+def test_status_lists_an_approve_answer_for_a_stopped_unit(tmp_path):
+    root = _stopped_root(tmp_path)
+    ledger.append(root, [{"type": "ask", "id": "u-ok", "title": "Ship?", "question": "Ship it?",
+                          "kind": "approve", "options": [], "files": [], "unit": "u"}], by="cli")
+    ledger.append(root, [{"type": "answer", "ask": "u-ok", "rev": 1, "answer": "change",
+                          "note": "smaller"}], by="user")
+    assert "answered u-ok for u: change (smaller)" in _status_out(root)
+
+
+def test_status_lists_a_text_answer_and_its_note_is_the_label(tmp_path):
+    root = _stopped_root(tmp_path)
+    ledger.append(root, [{"type": "ask", "id": "host", "title": "Host", "question": "Which?",
+                          "kind": "text", "options": [], "files": [], "unit": None}], by="cli")
+    ledger.append(root, [{"type": "answer", "ask": "host", "rev": 1, "answer": "text",
+                          "note": "staging-1"}], by="user")
+    assert "answered host: staging-1" in _status_out(root)
+
+
+def test_status_hides_a_closed_answered_text_ask(tmp_path):
+    root = _stopped_root(tmp_path)
+    ledger.append(root, [{"type": "ask", "id": "host", "title": "Host", "question": "Which?",
+                          "kind": "text", "options": [], "files": [], "unit": None}], by="cli")
+    ledger.append(root, [{"type": "answer", "ask": "host", "rev": 1, "answer": "text",
+                          "note": "staging-1"}], by="user")
+    assert "answered host: staging-1" in _status_out(root)
+    ledger.append(root, [{"type": "ask_close", "ask": "host", "outcome": "retried"}],
+                  by="orchestrator")
+    assert not any("host" in line for line in _status_out(root))
+
+
+def test_status_stopped_line_shows_the_last_line_of_the_note_without_a_failed_check(tmp_path):
+    root = _stopped_root(tmp_path, note="first line\n  two valid designs: metric or imperial  \n")
+    stopped = next(line for line in _status_out(root) if line.startswith("stopped u"))
+    assert "last line 'two valid designs: metric or imperial'" in stopped
+
+
+def test_orchestrator_cannot_ask_again_an_answered_ask_through_the_cli(tmp_path, monkeypatch):
+    root = _human_root(tmp_path)
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    code, _, err = _run_cli("--root", root, "ask", "--id", "u-approve", "--title", "Again",
+                            "--question", "Again?", "--kind", "approve", "--unit", "u")
+    assert code == 1 and "ask u-approve is answered: act on the answer, then close it" in err
+    answered = next(a for a in ledger.load(root)["asks"] if a["id"] == "u-approve")
+    assert answered["state"] == "answered" and answered["answer"] == "yes"
+
+
+def test_orchestrator_may_ask_again_after_the_answer_is_closed(tmp_path, monkeypatch):
+    root = _human_root(tmp_path)
+    assert _run_cli("--root", root, "close", "u-approve", "--outcome", "done")[0] == 0
+    monkeypatch.setenv(ACTOR, "orchestrator")
+    code, out, _ = _run_cli("--root", root, "ask", "--id", "u-approve", "--title", "Again",
+                            "--question", "Again?", "--kind", "approve", "--unit", "u")
+    assert code == 0 and out.strip() == "opened 1 ask(s)"

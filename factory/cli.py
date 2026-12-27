@@ -279,8 +279,11 @@ def _warnings(config):
     return out
 
 
-def _cap(fixed, sections, limit):
-    """Fixed lines, then the sections; each section is cut so the total stays within limit."""
+def _cap(fixed, sections, limit, keep=()):
+    """Fixed lines, then the sections; each section is cut so the total stays within limit.
+
+    Sections whose index is in keep are cut only when no other section has lines left.
+    """
     room = limit - len(fixed)
     shown = [list(lines) for _label, lines in sections]
     cut = [0] * len(sections)
@@ -289,9 +292,12 @@ def _cap(fixed, sections, limit):
         return sum(len(part) + (1 if cut[i] else 0) for i, part in enumerate(shown))
 
     while total() > room:
-        longest = max(range(len(shown)), key=lambda k: len(shown[k]))
-        if not shown[longest]:
+        open_ = [k for k in range(len(shown)) if shown[k] and k not in keep]
+        if not open_:
+            open_ = [k for k in range(len(shown)) if shown[k]]
+        if not open_:
             break
+        longest = max(open_, key=lambda k: len(shown[k]))
         shown[longest].pop()
         cut[longest] += 1
     out = list(fixed)
@@ -302,10 +308,15 @@ def _cap(fixed, sections, limit):
     return out
 
 
+def _last_text_line(text):
+    """Last non-empty line of a text, stripped; "" when there is none."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 def _tail_last(check):
     """Last non-empty line of a check's tail."""
-    lines = [line.strip() for line in (check.get("tail") or "").splitlines() if line.strip()]
-    return lines[-1] if lines else ""
+    return _last_text_line(check.get("tail"))
 
 
 def _last_run(state, unit_id):
@@ -338,21 +349,44 @@ def _status_lines(state, config):
         run = _last_run(state, unit["id"])
         station = last.get("station") or _station_of(unit)
         names = ", ".join(c["name"] for c in last.get("checks") or []) or "none"
-        tail = _tail_last(last["checks"][0]) if last.get("checks") else ""
+        tail = _tail_last(last["checks"][0]) if last.get("checks") else _last_text_line(last.get("note"))
         stopped.append(f"stopped {unit['id']} at {station} run {run['run'] if run else '-'}: "
                        f"rescues {unit['rescues']}, failed checks {names}, "
                        f"last line '{tail}', retry note {unit.get('goto_note') or '-'}")
     asks = [f"ask {a['id']}: {a['title']}" for a in state["asks"] if a["state"] == "open"]
-    texts = []
-    for decision in state["decisions"]:
-        ask = next((a for a in state["asks"] if a["id"] == decision["ask"]), None)
-        if ask and ask["kind"] == "text" and ask["state"] != "open":
-            texts.append(f"answered {ask['id']}: {decision['note']}")
+    answered = _answered_lines(state)
     paused = [f"paused {sid}: {info.get('reason') or ''}"
               for sid, info in state["stations"].items() if info.get("paused") is True]
-    sections = [("stations", stations), ("stopped units", stopped), ("open asks", asks),
-                ("answered text asks", texts), ("paused stations", paused)]
-    return _cap(fixed, sections, STATUS_LINES)
+    sections = [("answered asks", answered), ("stations", stations), ("stopped units", stopped),
+                ("open asks", asks), ("paused stations", paused)]
+    return _cap(fixed, sections, STATUS_LINES, keep=(0,))
+
+
+def _answered_lines(state):
+    """One line per answered ask the orchestrator still has to act on: every text ask, and every
+    ask whose unit is stopped. A closed ask is not listed. The newest answer is used."""
+    stopped = {u["id"] for u in state["units"] if u["state"] == "stopped"}
+    notes = {}
+    for decision in state["decisions"]:
+        notes.setdefault(decision["ask"], decision.get("note") or "")
+    lines = []
+    for ask in state["asks"]:
+        if ask["state"] != "answered":
+            continue
+        if ask["kind"] != "text" and ask["unit"] not in stopped:
+            continue
+        note = notes.get(ask["id"], "")
+        if ask["kind"] == "text":
+            label = note
+            extra = ""
+        else:
+            label = ask["answer"]
+            if ask["kind"] == "choice":
+                label = next((o["label"] for o in ask["options"] if o["id"] == ask["answer"]), label)
+            extra = f" ({note})" if note else ""
+        unit = f" for {ask['unit']}" if ask["unit"] else ""
+        lines.append(f"answered {ask['id']}{unit}: {label}{extra}")
+    return lines
 
 
 def _station_of(unit):

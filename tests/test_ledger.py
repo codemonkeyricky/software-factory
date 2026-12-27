@@ -606,3 +606,32 @@ def test_answer_to_a_question_closed_normally_says_it_is_closed(root):
     add(root, [ask_close("q")])
     with pytest.raises(LedgerError, match="this question is closed"):
         add(root, [answer("q", 1, "yes")], by="user")
+
+
+def _choice(aid, uid):
+    """A choice ask event for unit uid."""
+    return {"type": "ask", "id": aid, "title": "Units?", "question": "Which?", "kind": "choice",
+            "options": [{"id": "metric", "label": "Metric"}], "files": [], "unit": uid}
+
+
+def test_orchestrator_asks_of_an_answered_ask_are_refused_on_append_only(root):
+    add(root, [goal(), unit("a", ["build"]), _choice("q", "a")], by="cli")
+    add(root, [answer("q", 1, "metric", "use metric units")], by="user")
+    with pytest.raises(LedgerError, match="ask q is answered: act on the answer, then close it"):
+        add(root, [_choice("q", "a")], by="orchestrator")
+    state = ledger.load(root)
+    assert state["asks"][0]["state"] == "answered" and state["asks"][0]["answer"] == "metric"
+    add(root, [ask_close("q", "retried")], by="orchestrator")
+    add(root, [_choice("q", "a")], by="orchestrator")
+    assert ledger.load(root)["asks"][0]["state"] == "open"
+
+
+def test_old_ledger_with_an_orchestrator_reask_still_loads(root):
+    add(root, [goal(), unit("a", ["build"]), _choice("q", "a")], by="cli")
+    add(root, [answer("q", 1, "metric", "use metric units")], by="user")
+    event = dict(_choice("q", "a"), v=1, seq=5, ts="2026-12-27T00:00:00Z", by="orchestrator")
+    with open(ledger.ledger_file(root), "ab") as handle:
+        handle.write((json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8"))
+    state = ledger.load(root)
+    assert state["error"] is None and state["seq"] == 5
+    assert state["asks"][0]["state"] == "open"

@@ -307,6 +307,11 @@ class _Replay:
                      if self.kinds.get(st) == "human"}
         return ask["id"] in human_ids and ask["rev_seq"] <= unit["arrived_seq"]
 
+    def answered_open(self, aid):
+        """True when an ask has an answer that is not closed and not stale: asking it again would wipe it."""
+        ask = self.asks.get(aid)
+        return ask is not None and ask["answer"] is not None and not ask["closed"] and not self._stale(ask)
+
     def _answered_now(self, ask):
         """True when an ask is closed, or has an answer on a revision that is not stale."""
         if ask is None or self._stale(ask):
@@ -678,6 +683,8 @@ def append(root, events, by):
                 raise LedgerError(f"event {index}: {problem}")
             if by != "conveyor" and event["type"] in CONVEYOR_ONLY:
                 raise LedgerError(f"event {index}: only the conveyor writes {event['type']}")
+            if by == "orchestrator" and event["type"] == "ask" and replay.answered_open(event["id"]):
+                raise LedgerError(f"event {index}: ask {event['id']} is answered: act on the answer, then close it")
             try:
                 replay.apply(event)
             except LedgerError as exc:

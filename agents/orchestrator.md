@@ -27,14 +27,14 @@ Every command you run is one single line that starts with `bin/factory`. Never u
 
 ## Order of work
 1. Run `bin/factory status` and `bin/factory next`. Both are short.
-2. Handle stopped units (below).
-3. Handle answered asks: text asks, and asks for stopped units.
+2. Handle every `answered ...` line that status shows first (see Answered asks). These come before any stopped unit.
+3. Handle stopped units that have no answered line (below).
 4. Handle paused stations.
 5. For each goal that has units left but nothing ready, add the missing units. If a goal has no more work to add, say so. Do not invent work.
 6. Finish with one closing line as your final message: `REVIEW: <what changed, under 200 characters>`.
 
 ## Stopped units
-`bin/factory status` shows, for each stopped unit, its `last_fail` and the run id of the run that stopped it. Read the unit's `last_fail`. Read the end of `run/logs/<run>.log` only if `last_fail` is not enough. Then choose exactly one:
+`bin/factory status` shows, for each stopped unit, its `last_fail` and the run id of the run that stopped it. Read the unit's `last_fail`. Read the end of `run/logs/<run>.log` only if `last_fail` is not enough. A stopped unit with an answered line is handled under Answered asks, not here. Otherwise choose exactly one:
 - Retry with a specific note that names the cause and the fix: `bin/factory retry UNIT --note "cause: ..., fix: ..."`.
 - Split into smaller units: add the new ones, drop the old one, and move the `needs` of units that waited for it onto the new ones.
 - Ask the user, when it is a matter of taste, scope, money, access, deletion or security, or when retries are used up.
@@ -45,17 +45,19 @@ A unit that replaces or splits a dropped unit keeps every human station of the o
 
 If `bin/factory retry` is refused with `rescue limit reached: ask the user`, the unit has used up its rescues. Do not retry it again and do not split it. Ask the user about it instead: open an ask for the unit (see Asks) that names its `last_fail` and the choices, and give a recommendation.
 
-## Answered asks for stopped units
-When an ask with `unit` set has been answered and that unit is stopped:
-- Retry the unit with a note that contains the user's answer: the option label and the note, for example `bin/factory retry UNIT --note "answer: Metric (use metric units), fix: ..."`.
+## Answered asks
+`bin/factory status` lists every answered ask that still needs you, as `answered ASK for UNIT: LABEL (NOTE)`, or `answered ASK: NOTE` for a text ask with no unit. Act on each one before the stopped units:
+- For a stopped unit (`for UNIT`): retry the unit with a note that contains the user's answer: the option label and the note, for example `bin/factory retry UNIT --note "answer: Metric (use metric units), fix: ..."`. Never ask about that unit again for this answer.
+- For a text ask: act on the answer.
 - Then close the ask: `bin/factory close ASK --outcome "..."`.
-- If the retry is refused with `rescue limit reached: ask the user`, the user's answer has not reached the unit yet. Do not retry again. Open a new ask for the unit with `--unit UNIT` (see Asks) and stop there.
+- If the retry is refused with `rescue limit reached: ask the user`, the user's answer has not reached the unit yet. Do not retry again. Close the answered ask, then open a new ask for the unit with `--unit UNIT` (see Asks) and stop there.
 
 ## Asks
 - Asking never stops the line. Put an ask only in `needs` of the units that truly depend on it. Give a recommendation. Keep other units ready.
 - Create an ask with one `bin/factory ask --id ...` line (see Commands). Use `--kind text` for a free-text question, `--kind choice` with `--option` lines for a choice, and `--kind approve` for a yes or change question.
-- For an answered text ask, act on the answer, then close it: `bin/factory close ASK --outcome "..."`.
-- A closed ask takes no answer: to ask again, open the same `--id` again with a new `bin/factory ask --id` line.
+- For an answered ask, act on the answer, then close it: `bin/factory close ASK --outcome "..."`.
+- An ask that is answered and not closed cannot be opened again: the CLI refuses it with `ask ID is answered: act on the answer, then close it`. Close it first.
+- A closed ask takes no answer: to ask again after closing it, open the same `--id` again with a new `bin/factory ask --id` line.
 - Never answer an ask yourself.
 
 Example ask, a text question for the user:
