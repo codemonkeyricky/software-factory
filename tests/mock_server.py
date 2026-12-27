@@ -309,6 +309,26 @@ def metrics(units, now, case):
     }
 
 
+def reviews_for(case, now):
+    """One orchestrator review twelve minutes ago for the rich cases, none otherwise."""
+    if case not in ("normal", "error", "noanswer"):
+        return []
+    return [{"seq": 40, "ts": iso(now - timedelta(minutes=12)), "seq_seen": 39,
+             "summary": "Checked the line; nothing to change.", "cost_usd": 0.12, "ok": True}]
+
+
+def attention_for(case, now):
+    """Open loops and the wait before the next poll; the next poll is 1200 s after the review above."""
+    if case not in ("normal", "error", "noanswer"):
+        return {"loops": [], "next_poll_s": None}
+    loops = [
+        {"kind": "stopped", "id": "u6", "text": "\"Glue the frame\" is stopped: attempts used up"},
+        {"kind": "paused", "id": "check",
+         "text": "Station check is paused by the conveyor: 3 units failed in a row"},
+    ]
+    return {"loops": loops, "next_poll_s": 1200}
+
+
 def build_state(case, tick):
     """Return the /api/state body for one case."""
     now = utc_now()
@@ -330,13 +350,14 @@ def build_state(case, tick):
             "asks": asks,
             "decisions": decisions() if rich else [],
             "runs": run_rows(units, now),
-            "reviews": [],
+            "reviews": reviews_for(case, now),
             "cost_today": 0.0 if case == "empty" else 3.42,
         },
         "metrics": metrics(units, now, case),
         "config": CONFIG,
         "can_answer": case != "noanswer",
         "conveyor_alive": case != "error",
+        "attention": attention_for(case, now),
     }
 
 

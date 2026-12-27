@@ -91,7 +91,7 @@ def test_state_keys_and_config_shape(running):
     status, _, body = send(running.server_port, "GET", "/api/state")
     data = json.loads(body)
     assert status == 200
-    assert set(data) == {"state", "metrics", "config", "can_answer", "conveyor_alive"}
+    assert set(data) == {"state", "metrics", "config", "can_answer", "conveyor_alive", "attention"}
     assert set(data["config"]) == {"name", "stations", "default_route", "budget", "review"}
     assert set(data["config"]["stations"]["build"]) == {"kind", "wip", "retries"}
     assert data["can_answer"] is True
@@ -293,3 +293,41 @@ def test_broken_request_does_not_kill_server(running):
     port = running.server_port
     answer(port, "not json at all")
     assert send(port, "GET", "/api/state")[0] == 200
+
+
+def test_attention_gives_loops_and_the_poll_wait(running):
+    _, _, body = send(running.server_port, "GET", "/api/state")
+    attention = json.loads(body)["attention"]
+    assert set(attention) == {"loops", "next_poll_s"}
+    assert attention["loops"] == []
+    assert attention["next_poll_s"] == 1200
+
+
+def test_attention_poll_wait_is_null_without_review_command(running, root):
+    config = dict(CONFIG, review={"every_s": 1200, "command": [], "max_rescues": 2})
+    (root / "factory.json").write_text(json.dumps(config), encoding="utf-8")
+    _, _, body = send(running.server_port, "GET", "/api/state")
+    data = json.loads(body)
+    assert data["attention"]["next_poll_s"] is None
+    assert data["attention"]["loops"] == []
+
+
+def test_attention_reads_max_every_s_and_hides_command(running, root):
+    config = dict(CONFIG, review={"every_s": 60, "max_every_s": 300, "command": ["claude", "secret-token"]})
+    (root / "factory.json").write_text(json.dumps(config), encoding="utf-8")
+    _, _, body = send(running.server_port, "GET", "/api/state")
+    assert json.loads(body)["attention"]["next_poll_s"] == 60
+    assert b"secret-token" not in body
+
+
+def test_failed_review_with_broken_ledger_still_answers(running, root):
+    ledger.append(root, [{"type": "review", "seq_seen": 0, "summary": "review failed: exit 1",
+                          "cost_usd": 0.0, "ok": False}], by="conveyor")
+    with open(ledger.ledger_file(root), "a", encoding="utf-8") as handle:
+        handle.write("this is not json\n")
+    status, _, body = send(running.server_port, "GET", "/api/state")
+    data = json.loads(body)
+    assert status == 200
+    assert data["state"]["error"] is not None
+    assert [loop["kind"] for loop in data["attention"]["loops"]] == ["review-failed"]
+    assert data["attention"]["next_poll_s"] is not None

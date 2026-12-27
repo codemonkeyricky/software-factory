@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from factory import ledger, metrics
+from factory import attention, ledger, metrics
 
 DEFAULT_PORT = 8990
 MAX_BODY = 16 * 1024
@@ -74,6 +74,29 @@ def config_view(config):
         "budget": {"run_usd": budget.get("run_usd"), "day_usd": budget.get("day_usd")},
         "review": {"max_rescues": review.get("max_rescues")},
     }
+
+
+def _seconds(value, default):
+    """Return value as a number of seconds, or default when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return default
+    return value
+
+
+def attention_view(state, config):
+    """Return the open loops and, when a review command is set, the wait before the next poll.
+
+    The command itself is never returned; only the number of seconds.
+    """
+    review = config.get("review")
+    review = review if isinstance(review, dict) else {}
+    every_s = _seconds(review.get("every_s"), 1200)
+    max_every_s = _seconds(review.get("max_every_s"), 14400)
+    command = review.get("command")
+    next_poll = None
+    if isinstance(command, list) and command:
+        next_poll = attention.next_poll_s(state, every_s, max_every_s)
+    return {"loops": attention.open_loops(state), "next_poll_s": next_poll}
 
 
 def pid_exists(pid):
@@ -242,6 +265,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "config": config_view(config),
             "can_answer": self.server.can_answer,
             "conveyor_alive": conveyor_alive(self.server.root),
+            "attention": attention_view(state, config),
         }
         self._json(200, payload)
 

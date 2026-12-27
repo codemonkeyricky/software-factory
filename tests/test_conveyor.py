@@ -14,7 +14,7 @@ import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from factory import cli, conveyor, gitwork, ledger
+from factory import attention, cli, conveyor, gitwork, ledger
 from factory.server import make_server
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1142,3 +1142,197 @@ def test_unit_needing_an_approval_runs_after_the_answer_even_once_its_unit_moved
     assert unit_of(root, "b")["state"] == "done"
     answered = next(a for a in ledger.load(root)["asks"] if a["id"] == "a-approve")
     assert of_type(root, "step_start", "b")[0]["seq"] > answered["answer_seq"]
+
+
+# Review rules: failed reviews, timer triggers, the poll wait and the day cap.
+# Fake review commands (scripts, no model) and a fake clock for the direct checks.
+
+REVIEW_FLAKY = (
+    "import os, pathlib, sys\n"
+    "sys.stdin.read()\n"
+    "p = pathlib.Path(os.environ['FACTORY_ROOT'], 'review-tried')\n"
+    "if p.exists():\n"
+    "    print('REVIEW: handled')\n"
+    "    sys.exit(0)\n"
+    "p.touch()\n"
+    "sys.exit(1)\n"
+)
+REVIEW_IGNORES = "import sys\nsys.stdin.read()\nprint('REVIEW: looked, changed nothing')\n"
+REVIEW_FAILS = "import sys\nsys.stdin.read()\nsys.exit(1)\n"
+REVIEW_HUGE = "import sys\nsys.stdin.read()\nprint('x' * 30000)\nsys.exit(1)\n"
+REVIEW_SILENT = "import sys\nsys.stdin.read()\n"
+CLOCK_T0 = 1_800_000_000  # a whole epoch second, so the ledger stamps are exact
+
+
+class FakeClock:
+    """Stands in for the time module inside conveyor: time() returns what the test sets."""
+
+    monotonic = staticmethod(time.monotonic)  # taken before the method below shadows the name
+    sleep = staticmethod(time.sleep)
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+
+def _chain(count):
+    """count reviews that each changed nothing: review i has seq i+2 and seq_seen i+1, all ok."""
+    return [{"seq": i + 2, "seq_seen": i + 1, "ts": _stamp(CLOCK_T0), "summary": "",
+             "cost_usd": 0.0, "ok": True} for i in range(count)]
+
+
+def _review_state(reviews, units, seq, asks=(), cost=0.0):
+    """A state dict with the keys the review rules read."""
+    return {"seq": seq, "reviews": reviews, "units": list(units), "asks": list(asks),
+            "stations": {}, "cost_today": cost}
+
+
+def _review_line(root, monkeypatch, every_s=100):
+    """A conveyor on the fake clock whose review worker does nothing."""
+    clock = FakeClock(CLOCK_T0)
+    monkeypatch.setattr(conveyor, "time", clock)
+    line = conveyor.Conveyor(root)
+    line.review_cfg = {"every_s": every_s, "command": ["unused"]}
+    monkeypatch.setattr(line, "_work_review", lambda job, command: None)
+    return line, clock
+
+
+def test_failed_review_is_recorded_not_ok_and_the_same_stop_is_reviewed_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0.2)
+    monkeypatch.setattr(attention, "MIN_GAP_S", 0.2)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_FLAKY)})
+    add_unit(root, "a", ["bad"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: len(of_type(root, "review")) >= 2, 30), \
+            "no second review after the failed one"
+    finally:
+        line.stopping = True
+        thread.join(10)
+    first, second = of_type(root, "review")[:2]
+    assert first["ok"] is False and first["summary"].startswith("review failed: "), first
+    assert second["ok"] is True and second["summary"] == "handled", second
+    assert second["seq_seen"] >= unit_of(root, "a")["stopped_seq"]
+
+
+def test_review_that_ignores_a_stopped_unit_is_polled_again_with_no_new_events(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0.2)
+    monkeypatch.setattr(attention, "MIN_GAP_S", 0.2)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1, "command": py(REVIEW_IGNORES)})
+    add_unit(root, "a", ["bad"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: len(of_type(root, "review")) >= 1, 20)
+        before = [e["type"] for e in read_events(root) if e["type"] != "review"]
+        assert wait_for(lambda: len(of_type(root, "review")) >= 3, 30), \
+            "the stopped unit was not polled again"
+    finally:
+        line.stopping = True
+        thread.join(10)
+    assert all(r["ok"] is True for r in of_type(root, "review"))
+    assert [e["type"] for e in read_events(root) if e["type"] != "review"] == before
+
+
+def test_failed_review_with_a_huge_last_line_is_recorded_and_cut(tmp_path):
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_HUGE)})
+    add_unit(root, "a", ["bad"])
+    line, thread = run_in_thread(root)
+    try:
+        assert wait_for(lambda: len(of_type(root, "review")) >= 1, 30), "no review was recorded"
+        assert wait_for(lambda: line.review_job is None, 30), "review_job was never cleared"
+    finally:
+        line.stopping = True
+        thread.join(10)
+    reviews = of_type(root, "review")
+    assert len(reviews) == 1, reviews
+    assert reviews[0]["ok"] is False
+    assert reviews[0]["summary"].startswith("review failed: ")
+    assert len(reviews[0]["summary"]) <= conveyor.SUMMARY_CHARS
+    assert line.review_job is None
+
+
+def test_every_s_0_with_a_stop_that_the_review_ignores_runs_one_review_and_ends(tmp_path, monkeypatch):
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 0, "command": py(REVIEW_SILENT)})
+    add_unit(root, "a", ["bad"])
+    line = conveyor.Conveyor(root)
+    thread = threading.Thread(target=line.run, kwargs={"until_idle": True}, daemon=True)
+    thread.start()
+    thread.join(60)
+    ended = not thread.is_alive()
+    line.stopping = True
+    thread.join(10)
+    assert ended, "run --until-idle did not end"
+    assert len(of_type(root, "review")) == 1
+
+
+def test_until_idle_ends_with_an_always_failing_review(tmp_path, monkeypatch):
+    monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0.2)
+    monkeypatch.setattr(attention, "MIN_GAP_S", 0.2)
+    stations = {"bad": {"kind": "script", "command": py(FAIL)}}
+    root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_FAILS)})
+    add_unit(root, "a", ["bad"])
+    line = conveyor.Conveyor(root)
+    thread = threading.Thread(target=line.run, kwargs={"until_idle": True}, daemon=True)
+    thread.start()
+    thread.join(60)
+    try:
+        assert not thread.is_alive(), "until-idle did not end"
+    finally:
+        line.stopping = True
+        thread.join(10)
+    reviews = of_type(root, "review")
+    assert len(reviews) >= 3
+    assert all(r["ok"] is False and r["summary"].startswith("review failed: ") for r in reviews)
+
+
+def test_wait_after_a_review_that_changed_nothing_doubles(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"])
+    line, clock = _review_line(root, monkeypatch, every_s=100)
+    stopped = [{"id": "a", "state": "stopped", "stopped_seq": 1}]
+    for count, wait in ((1, 100), (2, 200), (3, 400)):
+        state = _review_state(_chain(count), stopped, count + 1)
+        clock.now = CLOCK_T0 + wait - 1
+        assert line._review(state) is False and line.review_waiting is False, count
+        clock.now = CLOCK_T0 + wait
+        assert line._review(state) is True, count
+        line.review_job = None
+
+
+def test_quiet_factory_with_no_open_loops_and_no_new_events_gives_no_review(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"])
+    line, clock = _review_line(root, monkeypatch)
+    clock.now = CLOCK_T0 + 10 ** 6
+    state = _review_state(_chain(2), [{"id": "a", "state": "done", "stopped_seq": None}], 3)
+    assert line._review(state) is False
+    assert line.review_waiting is False and line._quiet(False) is True
+
+
+def test_stopped_unit_with_an_open_ask_gives_no_timed_review(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"])
+    line, clock = _review_line(root, monkeypatch)
+    ask = {"id": "a-review", "state": "open", "kind": "approve", "unit": "a", "title": "A",
+           "answer_seq": None}
+    stopped = {"id": "a", "state": "stopped", "stopped_seq": 1, "stopped_reason": "broke", "needs": []}
+    state = _review_state(_chain(1), [stopped], 2, asks=[ask])
+    clock.now = CLOCK_T0 + 10 ** 6
+    assert line._review(state) is False
+    assert line.review_waiting is False and line._quiet(False) is True
+
+
+def test_day_cap_still_blocks_a_timed_review(tmp_path, monkeypatch):
+    root = make_root(tmp_path, {"bad": {"kind": "script", "command": py(FAIL)}}, ["bad"],
+                     budget={"run_usd": 1, "day_usd": 1})
+    line, clock = _review_line(root, monkeypatch)
+    stopped = [{"id": "a", "state": "stopped", "stopped_seq": 1}]
+    state = _review_state(_chain(1), stopped, 2, cost=1.0)
+    clock.now = CLOCK_T0 + 10 ** 6
+    assert line._review(state) is False
+    assert line.review_waiting is False and line._quiet(False) is True
+    state["cost_today"] = 0.5  # under the cap: the same timed review is due
+    assert line._review(state) is True
