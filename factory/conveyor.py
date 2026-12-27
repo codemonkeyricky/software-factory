@@ -676,7 +676,7 @@ class Conveyor:
         failures = attention.review_failures(state)
         if last is not None or kind == "timer":
             since = _epoch(last["ts"]) if last is not None else self.started_at
-            if time.time() - since < self._gap(state, kind, failures, cfg):
+            if time.time() - since < self._gap(state, kind, cfg):
                 # Held back. A poll wait alone is not waiting, and neither is a line that failed 3 times.
                 self.review_waiting = failures < FAILURE_LIMIT and not (kind == "timer" and failures == 0)
                 return False
@@ -688,14 +688,16 @@ class Conveyor:
         _say("start review")
         return True
 
-    def _gap(self, state, kind, failures, cfg):
-        """Seconds to wait after the last review before the next one may start."""
-        every_s = cfg.get("every_s", DEFAULT_EVERY_S)
-        if failures:
-            return max(REVIEW_GAP_S, min(every_s, REVIEW_GAP_S * 2 ** failures))
-        if kind == "timer":
+    def _gap(self, state, kind, cfg):
+        """Seconds to wait after the last review before the next one may start.
+
+        A failed last review and a timer trigger wait attention.next_poll_s, the same wait the
+        page shows as "next in". An event after a good review waits REVIEW_GAP_S.
+        """
+        if kind == "timer" or attention.review_failures(state):
+            every_s = cfg.get("every_s", DEFAULT_EVERY_S)
             max_every_s = cfg.get("max_every_s", DEFAULT_MAX_EVERY_S)
-            return max(REVIEW_GAP_S, attention.next_poll_s(state, every_s, max_every_s))
+            return attention.next_poll_s(state, every_s, max_every_s)
         return REVIEW_GAP_S
 
     def _review_due(self, state, last, cfg):

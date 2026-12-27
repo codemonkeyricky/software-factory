@@ -322,7 +322,7 @@ def attention_for(case, now):
     if case not in ("normal", "error", "noanswer"):
         return {"loops": [], "next_poll_s": None}
     loops = [
-        {"kind": "stopped", "id": "u6", "text": "Unit u6 is stopped: Attempts used up"},
+        {"kind": "stopped", "id": "u6", "text": "\"Glue the frame\" is stopped: attempts used up"},
         {"kind": "paused", "id": "check",
          "text": "Station check is paused by the conveyor: 3 units failed in a row"},
     ]

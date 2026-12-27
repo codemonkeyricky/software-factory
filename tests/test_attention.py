@@ -9,8 +9,9 @@ def state(units=(), asks=(), stations=None, reviews=()):
             "reviews": list(reviews)}
 
 
-def unit(uid, st="ready", needs=(), reason=None):
-    return {"id": uid, "state": st, "needs": list(needs), "stopped_reason": reason}
+def unit(uid, st="ready", needs=(), reason=None, title=None):
+    return {"id": uid, "state": st, "needs": list(needs), "stopped_reason": reason,
+            "title": title or uid.title()}
 
 
 def ask(aid, st, kind="approve", uid=None, title="Title"):
@@ -44,9 +45,14 @@ def test_answered_approve_ask_for_working_unit_is_not_listed():
 
 
 def test_stopped_unit_is_a_loop():
-    s = state(units=[unit("a", "stopped", reason="tests fail")])
+    s = state(units=[unit("a", "stopped", reason="tests fail", title="Glue the frame")])
     assert attention.open_loops(s) == [
-        {"kind": "stopped", "id": "a", "text": "Unit a is stopped: tests fail"}]
+        {"kind": "stopped", "id": "a", "text": '"Glue the frame" is stopped: tests fail'}]
+
+
+def test_stopped_reason_starts_in_lower_case():
+    s = state(units=[unit("a", "stopped", reason="Attempts used up", title="Glue the frame")])
+    assert attention.open_loops(s)[0]["text"] == '"Glue the frame" is stopped: attempts used up'
 
 
 def test_stopped_unit_with_open_ask_is_not_listed():
@@ -63,10 +69,11 @@ def test_user_paused_station_is_not_listed_and_conveyor_paused_is():
 
 
 def test_dead_need_names_the_dropped_unit():
-    s = state(units=[unit("gone", "dropped"), unit("b", "blocked", needs=["unit:gone"])])
+    s = state(units=[unit("gone", "dropped", title="Old hinge"),
+                     unit("b", "blocked", needs=["unit:gone"], title="Frame")])
     assert attention.open_loops(s) == [
         {"kind": "dead-need", "id": "b",
-         "text": "Unit b needs dropped unit gone, so it can never start"}]
+         "text": '"Frame" needs dropped unit "Old hinge", so it can never start'}]
 
 
 def test_dropped_need_of_a_done_unit_is_not_listed():
@@ -110,6 +117,17 @@ def test_review_failures_counts_trailing_failures_only():
 def test_poll_waits_every_s_without_trailing_quiet_reviews():
     s = state(reviews=[review(5, 4), review(9, 8)])
     assert attention.next_poll_s(s, 1200, 14400) == 1200
+
+
+def test_failed_reviews_wait_60_seconds_doubled_per_trailing_failure():
+    one = state(reviews=[review(5, 4, ok=False)])
+    assert attention.next_poll_s(one, 1200, 14400) == 120
+    two = state(reviews=[review(5, 4), review(6, 5, ok=False), review(7, 6, ok=False)])
+    assert attention.next_poll_s(two, 1200, 14400) == 240
+    assert attention.next_poll_s(two, 200, 14400) == 200
+    many = state(reviews=[review(n, n - 1, ok=False) for n in range(1, 12)])
+    assert attention.next_poll_s(many, 1200, 14400) == 1200
+    assert attention.next_poll_s(many, 200000, 14400) == 60 * 2 ** 11
 
 
 def test_one_quiet_review_doubles_once():

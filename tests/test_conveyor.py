@@ -14,7 +14,7 @@ import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from factory import cli, conveyor, gitwork, ledger
+from factory import attention, cli, conveyor, gitwork, ledger
 from factory.server import make_server
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1199,6 +1199,7 @@ def _review_line(root, monkeypatch, every_s=100):
 
 def test_failed_review_is_recorded_not_ok_and_the_same_stop_is_reviewed_again(tmp_path, monkeypatch):
     monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0.2)
+    monkeypatch.setattr(attention, "MIN_GAP_S", 0.2)
     stations = {"bad": {"kind": "script", "command": py(FAIL)}}
     root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_FLAKY)})
     add_unit(root, "a", ["bad"])
@@ -1235,6 +1236,7 @@ def test_review_that_ignores_a_stopped_unit_is_polled_again_with_no_new_events(t
 
 def test_until_idle_ends_with_an_always_failing_review(tmp_path, monkeypatch):
     monkeypatch.setattr(conveyor, "REVIEW_GAP_S", 0.2)
+    monkeypatch.setattr(attention, "MIN_GAP_S", 0.2)
     stations = {"bad": {"kind": "script", "command": py(FAIL)}}
     root = make_root(tmp_path, stations, ["bad"], review={"every_s": 1200, "command": py(REVIEW_FAILS)})
     add_unit(root, "a", ["bad"])

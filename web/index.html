@@ -319,6 +319,8 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
   <section class="card" id="attention-section" aria-labelledby="attention-title" hidden>
     <h2 id="attention-title">Needs the orchestrator (<span id="attention-count">0</span>)</h2>
     <div id="attention-list" class="stop-list"></div>
+    <p id="attention-timing" class="small muted" hidden></p>
+    <p id="attention-failed" class="small" hidden>Last check failed</p>
   </section>
 
   <section class="card" aria-labelledby="line-title">
@@ -804,17 +806,13 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
 
   function makeLoop() {
     var node = el("article", "loop");
-    node._p = { text: el("p"), timing: el("p", "small muted"), failed: el("p", "small") };
-    node.append(node._p.text, node._p.timing, node._p.failed);
+    node._p = { text: el("p") };
+    node.append(node._p.text);
     return node;
   }
 
-  function updateLoop(node, loop, timing, failed) {
+  function updateLoop(node, loop) {
     setText(node._p.text, loop.text);
-    setText(node._p.timing, timing);
-    setHidden(node._p.timing, timing === "");
-    setText(node._p.failed, "Last check failed");
-    setHidden(node._p.failed, !failed);
   }
 
   function renderAttention() {
@@ -826,8 +824,10 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
     var timing = attentionTiming(attention.next_poll_s === undefined ? null : attention.next_poll_s);
     setText(nodes.attentionCount, list.length);
     setHidden(nodes.attentionSection, list.length === 0);
-    sync(nodes.attentionList, list, function (loop) { return loop.kind + ":" + loop.id; }, makeLoop,
-      function (node, loop) { updateLoop(node, loop, timing, failed); });
+    sync(nodes.attentionList, list, function (loop) { return loop.kind + ":" + loop.id; }, makeLoop, updateLoop);
+    setText(nodes.attentionTiming, timing);
+    setHidden(nodes.attentionTiming, timing === "");
+    setHidden(nodes.attentionFailed, !failed);
   }
 
   function renderWaiting() {
@@ -1364,7 +1364,7 @@ details > summary:focus-visible { outline: 3px solid var(--focus); }
   function init() {
     var ids = ["name", "line-state", "error-bar", "conn", "left", "of", "progress", "eta", "cost",
       "waiting-count", "waiting-empty", "waiting-list", "line", "stopped-section", "stopped-count",
-      "stopped-list", "attention-section", "attention-count", "attention-list", "goals", "goals-empty", "filter-text", "filter-state", "table-count", "units-body",
+      "stopped-list", "attention-section", "attention-count", "attention-list", "attention-timing", "attention-failed", "goals", "goals-empty", "filter-text", "filter-state", "table-count", "units-body",
       "show-more", "chart", "chart-value", "chart-summary", "failures-empty", "failures", "decision-count",
       "decisions-empty", "decisions"];
     ids.forEach(function (id) {
